@@ -68,12 +68,12 @@ python3 -m PyInstaller --noconfirm --clean --windowed \
   --name AudioMix \
   --icon "$WORK/AudioMix.icns" \
   --osx-bundle-identifier "app.audiomix.AudioMix" \
-  --add-data "audiomix/web:audiomix/web" \
+  --add-data "$ROOT/audiomix/web:audiomix/web" \
   --add-binary "$WORK/ffmpeg/ffmpeg:ffmpeg" \
   --add-binary "$WORK/ffmpeg/ffprobe:ffmpeg" \
-  --collect-submodules audiomix \
+  --paths "$ROOT" --collect-submodules audiomix \
   --workpath "$WORK/pyi" --specpath "$WORK" --distpath "$DIST" \
-  packaging/macos/AudioMix.py
+  "$ROOT/packaging/macos/AudioMix.py"
 
 APP="$DIST/AudioMix.app"
 PLIST="$APP/Contents/Info.plist"
