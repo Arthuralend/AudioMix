@@ -1,0 +1,353 @@
+"""Построение графа фильтров ffmpeg, экспорт и предпрослушивание."""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+import re
+import subprocess
+import threading
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
+
+from . import ffmpeg_tools
+from .formats import Format
+from .model import DUCK_PRESETS, ROLE_VOICE, Project, Track
+
+INTERNAL_RATE = 48000
+
+
+def _f(x: float) -> str:
+    return f"{x:.6f}".rstrip("0").rstrip(".") or "0"
+
+
+class RenderError(RuntimeError):
+    pass
+
+
+class Cancelled(RenderError):
+    pass
+
+
+@dataclass
+class Graph:
+    inputs: List[List[str]]   # аргументы ffmpeg для каждого входа
+    filter: str
+    out_label: str
+    length: float
+
+
+@functools.lru_cache(maxsize=256)
+def _channels_cached(path: str, mtime: float) -> int:
+    try:
+        return ffmpeg_tools.probe(path)["channels"]
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _channels(path: str) -> int:
+    try:
+        return _channels_cached(path, os.path.getmtime(path))
+    except OSError:
+        return 0
+
+
+def _track_chain(idx: int, t: Track, mix_end: float) -> Optional[str]:
+    length = t.play_length(mix_end)
+    if length <= 0.0005:
+        return None
+    seg = t.segment_length
+    parts = []
+    if _channels(t.path) == 1:
+        # моно -> одинаково в оба канала (без штатного ослабления на 3 дБ)
+        parts.append("pan=stereo|c0=c0|c1=c0")
+    parts += [
+        f"aformat=sample_fmts=fltp:sample_rates={INTERNAL_RATE}:channel_layouts=stereo",
+        f"atrim=start={_f(t.trim_start)}:end={_f(t.trim_start + seg)}",
+        "asetpts=PTS-STARTPTS",
+    ]
+    if t.loop and length > seg + 1e-3:
+        size = max(1, int(round(seg * INTERNAL_RATE)))
+        parts.append(f"aloop=loop=-1:size={size}")
+    parts += [f"atrim=end={_f(length)}", "asetpts=PTS-STARTPTS"]
+    if abs(t.volume_db) > 1e-6:
+        parts.append(f"volume={_f(t.volume_db)}dB")
+    fi, fo = t.effective_fades(mix_end)
+    if fi > 0:
+        parts.append(f"afade=t=in:st=0:d={_f(fi)}:curve={t.fade_curve}")
+    if fo > 0:
+        parts.append(f"afade=t=out:st={_f(length - fo)}:d={_f(fo)}:curve={t.fade_curve}")
+    if t.offset > 0:
+        parts.append(f"adelay=delays={int(round(t.offset * 1000))}:all=1")
+    return f"[{idx}:a]" + ",".join(parts)
+
+
+def _mix(labels: List[str], out: str, length: float) -> str:
+    pad = f"apad=whole_dur={_f(length)},atrim=end={_f(length)}"
+    if len(labels) == 1:
+        return f"{labels[0]}{pad}[{out}]"
+    return (f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:"
+            f"dropout_transition=0:normalize=0,{pad}[{out}]")
+
+
+def build_graph(project: Project, *, start: float = 0.0, master: bool = True,
+                loudnorm: Optional[str] = None) -> Graph:
+    """Строит filter_complex.
+
+    loudnorm: готовая строка фильтра loudnorm (для 2-го прохода) или None,
+    тогда при project.normalize используется однопроходный вариант.
+    """
+    length = project.mix_length()
+    if length <= 0:
+        raise RenderError("Нет звука для микширования: добавьте дорожки или включите их.")
+    inputs: List[List[str]] = []
+    chains: List[str] = []
+    voices: List[str] = []
+    musics: List[str] = []
+    for t in project.tracks:
+        if t.muted or t.segment_length <= 0:
+            continue
+        chain = _track_chain(len(inputs), t, length)
+        if chain is None:
+            continue
+        label = f"t{len(inputs)}"
+        inputs.append(["-i", t.path])
+        chains.append(f"{chain}[{label}]")
+        (voices if t.role == ROLE_VOICE else musics).append(f"[{label}]")
+    if not inputs:
+        raise RenderError("Ни одна дорожка не попадает в микс (проверьте смещения и длину).")
+
+    if project.ducking and voices and musics:
+        _, thr, ratio = DUCK_PRESETS.get(project.duck_preset, DUCK_PRESETS["medium"])
+        chains.append(_mix(voices, "vmix", length))
+        chains.append("[vmix]asplit=2[vout][vsc]")
+        chains.append(_mix(musics, "mmix", length))
+        chains.append(f"[mmix][vsc]sidechaincompress=threshold={thr}:ratio={ratio}:"
+                      f"attack=15:release=450:knee=4:makeup=1[mduck]")
+        chains.append("[vout][mduck]amix=inputs=2:duration=longest:dropout_transition=0:"
+                      f"normalize=0,atrim=end={_f(length)}[mix]")
+    else:
+        chains.append(_mix(voices + musics, "mix", length))
+
+    post: List[str] = []
+    if master:
+        if abs(project.master_volume_db) > 1e-6:
+            post.append(f"volume={_f(project.master_volume_db)}dB")
+        mfi = min(project.master_fade_in, length)
+        mfo = min(project.master_fade_out, length)
+        if mfi > 0:
+            post.append(f"afade=t=in:st=0:d={_f(mfi)}:curve=qsin")
+        if mfo > 0:
+            post.append(f"afade=t=out:st={_f(length - mfo)}:d={_f(mfo)}:curve=qsin")
+        if loudnorm:
+            post.append(loudnorm)
+        elif project.normalize:
+            post.append(f"loudnorm=I={_f(project.target_lufs)}:TP=-1.5:LRA=11")
+        if loudnorm or project.normalize:
+            post.append(f"aresample={INTERNAL_RATE}")
+        if project.limiter:
+            post.append("alimiter=limit=0.944:attack=5:release=50:level=0:latency=1")
+    if start > 0:
+        post += [f"atrim=start={_f(start)}", "asetpts=PTS-STARTPTS"]
+    if post:
+        chains.append("[mix]" + ",".join(post) + "[out]")
+        out = "out"
+    else:
+        out = "mix"
+    return Graph(inputs=inputs, filter=";\n".join(chains), out_label=out,
+                 length=max(0.0, length - start))
+
+
+def _input_args(g: Graph) -> List[str]:
+    args: List[str] = []
+    for inp in g.inputs:
+        args += inp
+    return args
+
+
+def command(g: Graph, output_args: List[str]) -> List[str]:
+    return ([ffmpeg_tools.tool("ffmpeg"), "-hide_banner", "-nostdin", "-y"]
+            + _input_args(g)
+            + ["-filter_complex", g.filter, "-map", f"[{g.out_label}]", "-vn"]
+            + output_args)
+
+
+ProgressCb = Callable[[float, str], None]  # (доля 0..1, текст этапа)
+
+
+def _run_ffmpeg(cmd: List[str], total: float, progress: Optional[ProgressCb], stage: str,
+                cancel: Optional[threading.Event], base: float = 0.0, span: float = 1.0
+                ) -> str:
+    cmd = cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            **ffmpeg_tools.popen_kwargs())
+    err_chunks: List[bytes] = []
+    t_err = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+    t_err.start()
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        if cancel is not None and cancel.is_set():
+            proc.kill()
+            proc.wait()
+            t_err.join()
+            proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            raise Cancelled("Отменено")
+        line = raw.decode("utf-8", "replace").strip()
+        if line.startswith("out_time_us=") and progress and total > 0:
+            try:
+                cur = int(line.split("=", 1)[1]) / 1e6
+            except ValueError:
+                continue
+            progress(base + span * max(0.0, min(1.0, cur / total)), stage)
+    proc.wait()
+    t_err.join()
+    proc.stdout.close()
+    if proc.stderr is not None:
+        proc.stderr.close()
+    err = b"".join(err_chunks).decode("utf-8", "replace")
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("Отменено")
+    if proc.returncode != 0:
+        tail = "\n".join(err.strip().splitlines()[-12:])
+        raise RenderError(f"Ошибка ffmpeg (код {proc.returncode}):\n{tail}")
+    return err
+
+
+def measure_loudness(project: Project, progress: Optional[ProgressCb] = None,
+                     cancel: Optional[threading.Event] = None, span: float = 0.5) -> dict:
+    """Первый проход loudnorm: измерение громкости."""
+    g = build_graph(project)
+    filt = g.filter.replace(
+        f"loudnorm=I={_f(project.target_lufs)}:TP=-1.5:LRA=11",
+        f"loudnorm=I={_f(project.target_lufs)}:TP=-1.5:LRA=11:print_format=json")
+    g = Graph(g.inputs, filt, g.out_label, g.length)
+    err = _run_ffmpeg(command(g, ["-f", "null", "-"]), g.length, progress,
+                      "Анализ громкости…", cancel, 0.0, span)
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", err, re.S)
+    if not m:
+        raise RenderError("Не удалось измерить громкость (loudnorm).")
+    return json.loads(m.group(0))
+
+
+def export(project: Project, out_path: str, fmt: Format, quality: int, *,
+           sample_rate: int = 48000, channels: int = 2,
+           metadata: Optional[dict] = None,
+           progress: Optional[ProgressCb] = None,
+           cancel: Optional[threading.Event] = None) -> None:
+    loud = None
+    base, span = 0.0, 1.0
+    if project.normalize:
+        m = measure_loudness(project, progress, cancel, 0.5)
+        loud = (f"loudnorm=I={_f(project.target_lufs)}:TP=-1.5:LRA=11"
+                f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
+                f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
+                f":offset={m['target_offset']}:linear=true")
+        base, span = 0.5, 0.5
+    g = build_graph(project, loudnorm=loud)
+    if sample_rate not in fmt.sample_rates:
+        sample_rate = fmt.sample_rates[-1] if sample_rate > fmt.sample_rates[-1] else fmt.sample_rates[0]
+    out_args = ["-ar", str(sample_rate), "-ac", str(channels)] + fmt.args(quality)
+    for k, v in (metadata or {}).items():
+        if v:
+            out_args += ["-metadata", f"{k}={v}"]
+    tmp = out_path + ".part." + fmt.ext
+    out_args += [tmp]
+    try:
+        _run_ffmpeg(command(g, out_args), g.length, progress, "Кодирование…", cancel, base, span)
+        os.replace(tmp, out_path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    if progress:
+        progress(1.0, "Готово")
+
+
+# --- предпрослушивание ---------------------------------------------------
+
+class Player:
+    """Воспроизведение микса с заданной позиции: ffmpeg -> ffplay (через pipe)."""
+
+    def __init__(self) -> None:
+        self.procs: List[subprocess.Popen] = []
+        self.tmpfile: Optional[str] = None
+
+    @property
+    def playing(self) -> bool:
+        return any(p.poll() is None for p in self.procs)
+
+    def play(self, project: Project, start: float = 0.0) -> float:
+        """Запускает воспроизведение, возвращает длительность звучания."""
+        self.stop()
+        g = build_graph(project, start=start)
+        if ffmpeg_tools.has_tool("ffplay"):
+            cmd = command(g, ["-ac", "2", "-ar", str(INTERNAL_RATE), "-c:a", "pcm_s16le",
+                              "-f", "wav", "pipe:1"])
+            ff = subprocess.Popen(
+                cmd[:1] + ["-v", "error"] + cmd[1:],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **ffmpeg_tools.popen_kwargs())
+            pl = subprocess.Popen(
+                [ffmpeg_tools.tool("ffplay"), "-nodisp", "-autoexit", "-loglevel", "quiet",
+                 "-i", "pipe:0"],
+                stdin=ff.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                **ffmpeg_tools.popen_kwargs())
+            assert ff.stdout is not None
+            ff.stdout.close()  # чтобы ffmpeg получил SIGPIPE, если ffplay закрыт
+            self.procs = [ff, pl]
+            return g.length
+        return self._play_fallback(g)
+
+    def _play_fallback(self, g: Graph) -> float:
+        import sys
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".wav", prefix="audiomix_preview_")
+        os.close(fd)
+        self.tmpfile = path
+        res = ffmpeg_tools.run(command(g, ["-ac", "2", "-c:a", "pcm_s16le", path]))
+        if res.returncode != 0:
+            raise RenderError(res.stderr.decode("utf-8", "replace")[-800:])
+        if os.name == "nt":
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return g.length
+        player = "afplay" if sys.platform == "darwin" else None
+        if player is None:
+            import shutil
+            player = shutil.which("paplay") or shutil.which("aplay")
+        if not player:
+            raise RenderError("Нет программы для воспроизведения (нужен ffplay).")
+        self.procs = [subprocess.Popen([player, path], stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)]
+        return g.length
+
+    def stop(self) -> None:
+        for p in self.procs:
+            if p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+        for p in self.procs:
+            try:
+                p.wait(timeout=2)
+            except Exception:
+                pass
+        self.procs = []
+        if os.name == "nt" and self.tmpfile:
+            try:
+                import winsound
+                winsound.PlaySound(None, 0)
+            except Exception:
+                pass
+        if self.tmpfile:
+            try:
+                os.remove(self.tmpfile)
+            except OSError:
+                pass
+            self.tmpfile = None
+

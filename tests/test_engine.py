@@ -1,0 +1,222 @@
+"""Тесты движка: проверяют реальный звук, полученный через ffmpeg.
+
+Запуск:  python -m unittest discover -s tests -v
+"""
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+import wave
+from array import array
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from audiomix import ffmpeg_tools, formats, render  # noqa: E402
+from audiomix.model import (LENGTH_LONGEST, LENGTH_MANUAL, ROLE_MUSIC, ROLE_VOICE,  # noqa: E402
+                            Project, Track, format_time, parse_time)
+
+HAVE_FFMPEG = ffmpeg_tools.has_tool("ffmpeg") and ffmpeg_tools.has_tool("ffprobe")
+
+
+def gen(path, expr, dur, channels=1):
+    if channels == 2:
+        expr = f"{expr}|{expr}"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    f"aevalsrc={expr}:d={dur}:s=48000", path], check=True)
+
+
+def read_wav(path):
+    with wave.open(path) as w:
+        assert w.getsampwidth() == 2
+        ch, rate = w.getnchannels(), w.getframerate()
+        data = array("h")
+        data.frombytes(w.readframes(w.getnframes()))
+    mono = [data[i] / 32768 for i in range(0, len(data), ch)]
+    return mono, rate
+
+
+def rms(samples, rate, t0, t1):
+    seg = samples[int(t0 * rate):int(t1 * rate)]
+    return math.sqrt(sum(x * x for x in seg) / max(1, len(seg)))
+
+
+def db(x):
+    return 20 * math.log10(max(x, 1e-9))
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "нужен ffmpeg")
+class EngineTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="audiomix_test_")
+        cls.voice = os.path.join(cls.tmp, "voice.wav")
+        cls.music = os.path.join(cls.tmp, "music.wav")
+        gen(cls.voice, "0.5*sin(2*PI*1000*t)", 4)            # «голос»: 4 с, тон 1 кГц
+        gen(cls.music, "0.5*sin(2*PI*200*t)", 3, channels=2)  # «музыка»: 3 с
+        cls.wav = formats.available_formats()["wav"]
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def track(self, path, role, **kw):
+        t = Track(path=path, role=role, duration=ffmpeg_tools.probe(path)["duration"])
+        for k, v in kw.items():
+            setattr(t, k, v)
+        return t
+
+    def render(self, p, name="out.wav"):
+        out = os.path.join(self.tmp, name)
+        render.export(p, out, self.wav, 0, sample_rate=48000, channels=2)
+        return read_wav(out)
+
+    def test_volume_db(self):
+        p = Project(tracks=[self.track(self.voice, ROLE_VOICE, volume_db=-6)], tail=0,
+                    limiter=False)
+        s, r = self.render(p)
+        level = db(rms(s, r, 1, 3))
+        expected = db(0.5 / math.sqrt(2)) - 6
+        self.assertAlmostEqual(level, expected, delta=0.3)
+
+    def test_voice_length_tail_and_offset(self):
+        p = Project(tracks=[self.track(self.voice, ROLE_VOICE, offset=1.5),
+                            self.track(self.music, ROLE_MUSIC, loop=True)],
+                    tail=2.0, limiter=False)
+        self.assertAlmostEqual(p.mix_length(), 7.5)
+        s, r = self.render(p)
+        self.assertAlmostEqual(len(s) / r, 7.5, delta=0.01)
+        # до старта голоса — только музыка (200 Гц), голос не звучит
+        self.assertLess(abs(db(rms(s, r, 0.5, 1.4)) - db(0.5 / math.sqrt(2))), 1.0)
+
+    def test_fade_in_out_and_cut_by_mix_end(self):
+        # музыка 3 с, но микс задан 2 с: fade out должен стоять у конца микса
+        m = self.track(self.music, ROLE_MUSIC, fade_in=0.5, fade_out=0.5, fade_curve="tri")
+        p = Project(tracks=[m], length_mode=LENGTH_MANUAL, manual_length=2.0, limiter=False)
+        s, r = self.render(p)
+        self.assertAlmostEqual(len(s) / r, 2.0, delta=0.01)
+        full = rms(s, r, 0.8, 1.2)
+        self.assertLess(rms(s, r, 0.0, 0.05), full * 0.15)     # начало — почти тишина
+        self.assertLess(rms(s, r, 1.95, 2.0), full * 0.15)     # конец — затухло
+        self.assertGreater(rms(s, r, 0.8, 1.2), 0.3)
+
+    def test_trim(self):
+        v = self.track(self.voice, ROLE_VOICE, trim_start=1.0, trim_end=2.5)
+        p = Project(tracks=[v], length_mode=LENGTH_LONGEST, limiter=False)
+        self.assertAlmostEqual(p.mix_length(), 1.5)
+        s, r = self.render(p)
+        self.assertAlmostEqual(len(s) / r, 1.5, delta=0.01)
+
+    def test_loop_fills_mix(self):
+        m = self.track(self.music, ROLE_MUSIC, loop=True)
+        p = Project(tracks=[m], length_mode=LENGTH_MANUAL, manual_length=8.0, limiter=False)
+        s, r = self.render(p)
+        self.assertAlmostEqual(len(s) / r, 8.0, delta=0.01)
+        self.assertGreater(rms(s, r, 6.5, 7.5), 0.3)  # после 3 с музыка продолжается
+
+    def test_ducking_lowers_music(self):
+        def music_level(ducking):
+            v = self.track(self.voice, ROLE_VOICE, offset=2.0)
+            m = self.track(self.music, ROLE_MUSIC, loop=True)
+            p = Project(tracks=[v, m], tail=0, ducking=ducking, duck_preset="strong",
+                        limiter=False)
+            out = os.path.join(self.tmp, f"duck{int(ducking)}.wav")
+            render.export(p, out, self.wav, 0)
+            # измеряем только музыку (200 Гц), убрав голос фильтром
+            res = subprocess.run(["ffmpeg", "-hide_banner", "-i", out, "-af",
+                                  "lowpass=f=400,lowpass=f=400,atrim=start=3:end=5,volumedetect",
+                                  "-f", "null", "-"], capture_output=True, text=True)
+            line = [x for x in res.stderr.splitlines() if "mean_volume" in x][0]
+            return float(line.split(":")[1].split()[0])
+
+        self.assertLess(music_level(True), music_level(False) - 6)
+
+    def test_all_formats_encode(self):
+        p = Project(tracks=[self.track(self.voice, ROLE_VOICE)], tail=0.5)
+        for key, f in formats.available_formats().items():
+            for q in range(len(f.qualities)):
+                out = os.path.join(self.tmp, f"fmt_{key}_{q}.{f.ext}")
+                render.export(p, out, f, q, sample_rate=f.sample_rates[0],
+                              metadata={"title": "Тест", "artist": "AudioMix"})
+                info = ffmpeg_tools.probe(out)
+                self.assertAlmostEqual(info["duration"], 4.5, delta=0.1, msg=out)
+
+    def test_normalize_two_pass(self):
+        v = self.track(self.voice, ROLE_VOICE, volume_db=-20)
+        p = Project(tracks=[v], tail=0, normalize=True, target_lufs=-16)
+        out = os.path.join(self.tmp, "norm.wav")
+        render.export(p, out, self.wav, 0)
+        res = subprocess.run(["ffmpeg", "-v", "info", "-i", out, "-af", "ebur128", "-f", "null",
+                              "-"], capture_output=True, text=True)
+        tail = res.stderr[res.stderr.rfind("Summary"):]
+        lufs = float(tail.split("I:")[1].split("LUFS")[0])
+        self.assertAlmostEqual(lufs, -16, delta=1.0)
+
+    def test_cancel(self):
+        p = Project(tracks=[self.track(self.music, ROLE_MUSIC, loop=True)],
+                    length_mode=LENGTH_MANUAL, manual_length=3600)
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(render.Cancelled):
+            render.export(p, os.path.join(self.tmp, "c.flac"), formats.available_formats()["flac"],
+                          0, cancel=ev)
+
+
+class ModelTest(unittest.TestCase):
+    def test_time_parse_format(self):
+        self.assertEqual(parse_time("1:23.5"), 83.5)
+        self.assertEqual(parse_time("83,5"), 83.5)
+        self.assertEqual(parse_time("1:00:00"), 3600)
+        self.assertEqual(format_time(83.5), "1:23.50")
+        with self.assertRaises(ValueError):
+            parse_time("abc")
+
+    def test_project_roundtrip(self):
+        p = Project(tracks=[Track(path="/x/голос.wav", role=ROLE_VOICE, duration=10,
+                                  trim_end=8.0)], ducking=True)
+        q = Project.from_dict(json.loads(json.dumps(p.to_dict())))
+        self.assertEqual(q.tracks[0].trim_end, 8.0)
+        self.assertTrue(q.ducking)
+        self.assertAlmostEqual(q.mix_length(), 10.0)
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "нужен ффмпег")
+class ServerTest(unittest.TestCase):
+    def test_api(self):
+        from audiomix import server
+        tmp = tempfile.mkdtemp(prefix="audiomix_srv_")
+        os.environ["AUDIOMIX_HOME"] = tmp
+        try:
+            srv, st = server.make_server(0, "tok")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(base + "/api/info")  # без токена — 403
+            info = json.load(urllib.request.urlopen(base + "/api/info?t=tok"))
+            self.assertTrue(info["ffmpeg"])
+            src = os.path.join(tmp, "v.wav")
+            gen(src, "0.3*sin(2*PI*500*t)", 2)
+            with open(src, "rb") as f:
+                req = urllib.request.Request(base + "/api/upload", f.read(), {
+                    "X-Token": "tok", "X-File-Name": "%D0%B3%D0%BE%D0%BB%D0%BE%D1%81.wav"})
+            up = json.load(urllib.request.urlopen(req))
+            self.assertTrue(up["name"].endswith(".wav"))
+            # путь вне рабочей папки отклоняется
+            bad = {"project": {"tracks": [{"path": src, "duration": 2}]}, "format": "mp3"}
+            req = urllib.request.Request(base + "/api/export", json.dumps(bad).encode(),
+                                         {"X-Token": "tok"})
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(req)
+            srv.shutdown()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

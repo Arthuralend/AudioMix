@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AudioMix — голос и музыка</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2300c2ff'/%3E%3Cstop offset='1' stop-color='%237a5cff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M8 16v0M12 11v10M16 7v18M20 12v8M24 15v2' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="bg-orbs" aria-hidden="true"><i></i><i></i><i></i></div>
+
+<header class="topbar glass">
+  <div class="brand">
+    <div class="logo">
+      <svg viewBox="0 0 32 32"><path d="M8 16v0M12 11v10M16 7v18M20 12v8M24 15v2"/></svg>
+    </div>
+    <div>
+      <div class="brand-name">Audio<span>Mix</span></div>
+      <div class="brand-sub">VOICE × MUSIC STUDIO</div>
+    </div>
+  </div>
+
+  <div class="transport">
+    <button class="icon-btn" id="btnHome" title="В начало (Home)">
+      <svg viewBox="0 0 24 24"><path d="M6 5v14M19 6l-9 6 9 6z"/></svg>
+    </button>
+    <button class="play-btn" id="btnPlay" title="Слушать / стоп (Пробел)">
+      <svg class="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z"/></svg>
+      <svg class="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></svg>
+    </button>
+    <div class="timecode"><span id="tcNow">0:00.00</span><em>/</em><span id="tcTotal">0:00.00</span></div>
+  </div>
+
+  <div class="top-actions">
+    <div class="btn-group">
+      <button class="ghost-btn" id="btnUndo" title="Отменить (Ctrl+Z)">
+        <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+      </button>
+      <button class="ghost-btn" id="btnRedo" title="Повторить (Ctrl+Shift+Z)">
+        <svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+      </button>
+    </div>
+    <div class="btn-group">
+      <button class="ghost-btn" id="btnNew">Новый</button>
+      <button class="ghost-btn" id="btnOpen">Открыть</button>
+      <button class="ghost-btn" id="btnSave">Сохранить</button>
+    </div>
+    <button class="primary-btn" id="btnExport">
+      <svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
+      Экспорт
+    </button>
+  </div>
+</header>
+
+<main>
+  <section class="card glass timeline-card">
+    <div class="card-head">
+      <div class="card-title">
+        <h2>Дорожки</h2>
+        <span class="hint" id="hint">Перетащите файлы сюда или нажмите «Добавить аудио»</span>
+      </div>
+      <div class="head-tools">
+        <div class="zoom">
+          <button class="icon-btn sm" id="btnZoomOut" title="Уменьшить (Ctrl + колесо)">
+            <svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+          <button class="chip" id="btnZoomFit" title="Показать весь микс">Весь микс</button>
+          <button class="icon-btn sm" id="btnZoomIn" title="Увеличить (Ctrl + колесо)">
+            <svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
+        </div>
+        <button class="accent-btn" id="btnAdd">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          Добавить аудио
+        </button>
+      </div>
+    </div>
+
+    <div class="timeline" id="timeline">
+      <div class="tl-headers" id="tlHeaders">
+        <div class="tl-corner">ДОРОЖКИ</div>
+        <div id="tlHeaderList"></div>
+      </div>
+      <div class="tl-scroll" id="tlScroll">
+        <div class="tl-spacer" id="tlSpacer"></div>
+        <canvas id="tlCanvas"></canvas>
+      </div>
+      <div class="tl-empty" id="tlEmpty">
+        <div class="empty-orb">
+          <svg viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
+        </div>
+        <h3>Начните с голоса диктора</h3>
+        <p>Перетащите сюда запись голоса и фоновую музыку (MP3, WAV, M4A, FLAC, OGG…).<br>
+          Первый файл станет голосом, остальные — музыкой. Роль можно поменять.</p>
+        <button class="accent-btn" id="btnAdd2">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> Выбрать файлы</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="panels">
+    <div class="card glass inspector" id="inspector">
+      <div class="card-head">
+        <div class="card-title">
+          <h2>Дорожка</h2>
+          <span class="track-name" id="inName">не выбрана</span>
+        </div>
+        <div class="head-tools">
+          <div class="seg" id="inRole">
+            <button data-v="voice">🎙 Голос</button>
+            <button data-v="music">🎵 Музыка</button>
+          </div>
+          <label class="switch" title="Выключить дорожку">
+            <input type="checkbox" id="inMute"><span></span><b>Выкл.</b>
+          </label>
+          <button class="icon-btn sm danger" id="btnRemove" title="Удалить дорожку (Delete)">
+            <svg viewBox="0 0 24 24"><path d="M5 7h14M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="field wide">
+          <div class="field-top"><label>Громкость</label><output id="inVolOut">0 дБ · 100%</output></div>
+          <input type="range" class="range" id="inVol" min="-40" max="12" step="0.5" value="0">
+        </div>
+
+        <div class="field">
+          <label>Начало в миксе</label>
+          <div class="row">
+            <input class="time" id="inOffset" placeholder="0:00.00">
+            <button class="chip" id="btnOffsetCursor" title="Поставить начало дорожки на курсор">⟵ курсор</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Повтор по кругу</label>
+          <label class="switch big"><input type="checkbox" id="inLoop"><span></span><b>если короче микса</b></label>
+        </div>
+
+        <div class="field">
+          <label>Взять из файла: с … по</label>
+          <div class="row">
+            <input class="time" id="inTrimStart" placeholder="0:00.00">
+            <span class="dash">—</span>
+            <input class="time" id="inTrimEnd" placeholder="до конца">
+          </div>
+        </div>
+        <div class="field">
+          <label>Обрезать по курсору</label>
+          <div class="row">
+            <button class="chip" id="btnCutBefore">✂ до курсора</button>
+            <button class="chip" id="btnCutAfter">✂ после курсора</button>
+            <button class="chip subtle" id="btnResetTrim" title="Вернуть весь файл">↺</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="field-top"><label>Плавное появление (fade in)</label><output id="inFadeInOut">0 с</output></div>
+          <input type="range" class="range fade" id="inFadeIn" min="0" max="20" step="0.1" value="0">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>Затухание (fade out)</label><output id="inFadeOutOut">0 с</output></div>
+          <input type="range" class="range fade" id="inFadeOut" min="0" max="20" step="0.1" value="0">
+        </div>
+        <div class="field wide">
+          <label>Форма затухания</label>
+          <div class="seg curves" id="inCurve"></div>
+        </div>
+      </div>
+      <div class="info" id="inInfo"></div>
+    </div>
+
+    <div class="card glass mixpanel">
+      <div class="card-head">
+        <div class="card-title"><h2>Весь микс</h2></div>
+        <div class="len-badge"><span>Итоговая длина</span><b id="mxTotal">0:00.00</b></div>
+      </div>
+
+      <div class="field">
+        <label>Длина итогового файла</label>
+        <div class="seg" id="mxMode">
+          <button data-v="voice">По голосу</button>
+          <button data-v="longest">По самой длинной</button>
+          <button data-v="manual">Вручную</button>
+        </div>
+        <div class="row mode-extra" id="mxVoiceExtra">
+          <span>музыка звучит после голоса ещё</span>
+          <input class="num" id="mxTail" type="number" min="0" max="600" step="0.5"> <span>с</span>
+        </div>
+        <div class="row mode-extra" id="mxManualExtra">
+          <span>длина</span><input class="time" id="mxLen" placeholder="1:00.00">
+        </div>
+        <div class="note" id="mxNote"></div>
+      </div>
+
+      <div class="field">
+        <div class="field-top"><label>Общая громкость</label><output id="mxVolOut">0 дБ</output></div>
+        <input type="range" class="range" id="mxVol" min="-24" max="12" step="0.5" value="0">
+      </div>
+
+      <div class="grid2 tight">
+        <div class="field"><label>Fade in всего микса, с</label>
+          <input class="num" id="mxFadeIn" type="number" min="0" max="600" step="0.5"></div>
+        <div class="field"><label>Fade out всего микса, с</label>
+          <input class="num" id="mxFadeOut" type="number" min="0" max="600" step="0.5"></div>
+      </div>
+
+      <div class="toggles">
+        <div class="toggle-row">
+          <label class="switch"><input type="checkbox" id="mxDuck"><span></span>
+            <b>Приглушать музыку, когда говорит голос</b></label>
+          <div class="seg small" id="mxDuckPreset">
+            <button data-v="light">слабо</button><button data-v="medium">средне</button><button data-v="strong">сильно</button>
+          </div>
+        </div>
+        <div class="toggle-row">
+          <label class="switch"><input type="checkbox" id="mxNorm"><span></span>
+            <b>Нормализовать громкость</b></label>
+          <select id="mxLufs" class="select">
+            <option value="-16">−16 LUFS · подкасты, соцсети</option>
+            <option value="-14">−14 LUFS · YouTube, стриминг</option>
+            <option value="-19">−19 LUFS · подкаст в моно</option>
+            <option value="-23">−23 LUFS · ТВ, радио (EBU R128)</option>
+          </select>
+        </div>
+        <div class="toggle-row">
+          <label class="switch"><input type="checkbox" id="mxLim"><span></span>
+            <b>Защита от перегрузки (лимитер)</b></label>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="dropzone" id="dropzone"><div><div class="drop-ring"></div>Отпустите, чтобы добавить файлы</div></div>
+<div class="toasts" id="toasts"></div>
+<input type="file" id="fileInput" multiple accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma,.aif,.aiff,.mka,.webm" hidden>
+<input type="file" id="projInput" accept=".amix,application/json" hidden>
+<audio id="audio" preload="none"></audio>
+
+<div class="modal" id="exportModal" hidden>
+  <div class="modal-card glass">
+    <div class="card-head">
+      <div class="card-title"><h2>Экспорт микса</h2><span class="hint" id="exInfo"></span></div>
+      <button class="icon-btn sm" id="exClose" title="Закрыть"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div class="formats" id="exFormats"></div>
+    <div class="grid2">
+      <div class="field"><label>Качество</label><select class="select" id="exQuality"></select></div>
+      <div class="field"><label>Частота дискретизации</label><div class="seg" id="exRate"></div></div>
+      <div class="field"><label>Каналы</label>
+        <div class="seg" id="exCh"><button data-v="2">Стерео</button><button data-v="1">Моно</button></div></div>
+      <div class="field"><label>Имя файла</label>
+        <div class="row"><input class="text" id="exName"><span class="ext" id="exExt">.mp3</span></div></div>
+      <div class="field"><label>Название (тег)</label><input class="text" id="exTitle"></div>
+      <div class="field"><label>Исполнитель (тег)</label><input class="text" id="exArtist"></div>
+    </div>
+    <div class="progress" id="exProgress" hidden>
+      <div class="bar"><i id="exBar"></i></div>
+      <div class="stage" id="exStage"></div>
+    </div>
+    <div class="ex-done" id="exDone" hidden>
+      <div class="done-icon"><svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></svg></div>
+      <div><b id="exDoneName"></b><span id="exDoneInfo"></span></div>
+      <a class="ghost-btn" id="exDownload" download>Скачать</a>
+      <button class="ghost-btn" id="exFolder">Открыть папку</button>
+    </div>
+    <div class="modal-actions">
+      <span class="hint" id="exWhere"></span>
+      <button class="ghost-btn" id="exCancel">Отмена</button>
+      <button class="primary-btn" id="exGo">
+        <svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg> Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
