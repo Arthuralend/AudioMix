@@ -36,6 +36,14 @@ class Cancelled(RenderError):
     pass
 
 
+class FFmpegFailed(RenderError):
+    """ffmpeg завершился с ошибкой; stderr — полный текст его сообщений."""
+
+    def __init__(self, msg: str, stderr: str = ""):
+        super().__init__(msg)
+        self.stderr = stderr
+
+
 @dataclass
 class Graph:
     inputs: List[List[str]]   # аргументы ffmpeg для каждого входа
@@ -285,7 +293,7 @@ def _run_ffmpeg(cmd: List[str], total: float, progress: Optional[ProgressCb], st
         # сообщения фильтров/кодеков (в квадратных скобках) — самое полезное для диагностики
         notes = [ln for ln in lines if ln.lstrip().startswith("[") and "@" in ln]
         tail = "\n".join((notes[-14:] or lines[-12:]))
-        raise RenderError(f"Ошибка ffmpeg (код {proc.returncode}):\n{tail}")
+        raise FFmpegFailed(f"Ошибка ffmpeg (код {proc.returncode}):\n{tail}", err)
     return err
 
 
@@ -297,8 +305,12 @@ def measure_loudness(project: Project, progress: Optional[ProgressCb] = None,
         f"loudnorm=I={_f(project.target_lufs)}:TP=-1.5:LRA=11",
         f"loudnorm=I={_f(project.target_lufs)}:TP=-1.5:LRA=11:print_format=json")
     g = Graph(g.inputs, filt, g.out_label, g.length)
-    err = _run_ffmpeg(command(g, ["-f", "null", "-"]), g.length, progress,
-                      "Анализ громкости…", cancel, 0.0, span)
+    try:
+        err = _run_ffmpeg(command(g, ["-f", "null", "-"]), g.length, progress,
+                          "Анализ громкости…", cancel, 0.0, span)
+    except FFmpegFailed as e:
+        # некоторые сборки ffmpeg ругаются в самом конце потока, хотя всё уже измерено
+        err = e.stderr
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", err, re.S)
     if not m:
         raise RenderError("Не удалось измерить громкость (loudnorm).")
@@ -310,33 +322,63 @@ def export(project: Project, out_path: str, fmt: Format, quality: int, *,
            metadata: Optional[dict] = None,
            progress: Optional[ProgressCb] = None,
            cancel: Optional[threading.Event] = None) -> None:
+    """Экспорт в два шага: микс -> временный WAV (32 бит float), затем WAV -> нужный формат.
+
+    Так кодирование не зависит от сложного графа фильтров, а если ffmpeg сообщил об
+    ошибке уже после того, как весь микс записан, результат всё равно сохраняется.
+    """
     loud = None
-    base, span = 0.0, 1.0
     if project.normalize:
-        m = measure_loudness(project, progress, cancel, 0.5)
+        m = measure_loudness(project, progress, cancel, 0.4)
         loud = (f"loudnorm=I={_f(project.target_lufs)}:TP=-1.5:LRA=11"
                 f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
                 f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
                 f":offset={m['target_offset']}:linear=true")
-        base, span = 0.5, 0.5
+        base, span = 0.4, 0.45
+    else:
+        base, span = 0.0, 0.8
     g = build_graph(project, loudnorm=loud)
     if sample_rate not in fmt.sample_rates:
         sample_rate = fmt.sample_rates[-1] if sample_rate > fmt.sample_rates[-1] else fmt.sample_rates[0]
-    out_args = ["-ar", str(sample_rate), "-ac", str(channels)] + fmt.args(quality)
-    for k, v in (metadata or {}).items():
-        if v:
-            out_args += ["-metadata", f"{k}={v}"]
+    tmp_wav = out_path + ".mix.part.wav"
     tmp = out_path + ".part." + fmt.ext
-    out_args += [tmp]
     try:
-        _run_ffmpeg(command(g, out_args), g.length, progress, "Кодирование…", cancel, base, span)
-        os.replace(tmp, out_path)
-    finally:
-        if os.path.exists(tmp):
+        try:
+            _run_ffmpeg(command(g, ["-c:a", "pcm_f32le", "-rf64", "auto", "-f", "wav", tmp_wav]),
+                        g.length, progress, "Сведение…", cancel, base, span)
+        except FFmpegFailed:
+            got = 0.0
             try:
-                os.remove(tmp)
-            except OSError:
+                got = ffmpeg_tools.probe(tmp_wav)["duration"]
+            except Exception:  # noqa: BLE001
                 pass
+            if got < g.length - 0.05:
+                raise
+        out_args = ["-ar", str(sample_rate), "-ac", str(channels)] + fmt.args(quality)
+        for k, v in (metadata or {}).items():
+            if v:
+                out_args += ["-metadata", f"{k}={v}"]
+        enc = [ffmpeg_tools.tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", tmp_wav,
+               "-map", "0:a", "-vn"] + out_args + [tmp]
+        _run_ffmpeg(enc, g.length, progress, "Кодирование…", cancel, base + span, 1.0 - base - span)
+        os.replace(tmp, out_path)
+    except FFmpegFailed as e:
+        log = os.path.join(os.path.dirname(out_path) or ".", "AudioMix — журнал ошибки.txt")
+        try:
+            with open(log, "w", encoding="utf-8") as f:
+                f.write(f"Файл: {out_path}\nДлина микса: {g.length:.3f} с\n\n"
+                        f"Граф фильтров:\n{g.filter}\n\nСообщения ffmpeg:\n{e.stderr}\n")
+            e.args = (f"{e}\n\nПодробный журнал: {log}",)
+        except OSError:
+            pass
+        raise
+    finally:
+        for f in (tmp, tmp_wav):
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
     if progress:
         progress(1.0, "Готово")
 

@@ -200,6 +200,40 @@ class EngineTest(unittest.TestCase):
             render.export(p, os.path.join(self.tmp, "c.flac"), formats.available_formats()["flac"],
                           0, cancel=ev)
 
+    # некоторые сборки ffmpeg сообщают об ошибке в самом конце, когда микс уже записан
+    def test_error_after_complete_mix_is_tolerated(self):
+        real = render._run_ffmpeg
+        calls = []
+
+        def flaky(cmd, *a, **kw):
+            err = real(cmd, *a, **kw)
+            calls.append(cmd)
+            if len(calls) == 1:
+                raise render.FFmpegFailed("Error while filtering: Invalid argument", err)
+            return err
+
+        p = Project(tracks=[self.track(self.voice, ROLE_VOICE)], tail=1)
+        render._run_ffmpeg = flaky
+        try:
+            s, r = self.render(p)
+        finally:
+            render._run_ffmpeg = real
+        self.assertAlmostEqual(len(s) / r, 5.0, delta=0.02)
+
+    def test_real_error_is_reported(self):
+        real = render._run_ffmpeg
+
+        def broken(cmd, *a, **kw):
+            raise render.FFmpegFailed("сломано", "")
+
+        p = Project(tracks=[self.track(self.voice, ROLE_VOICE)], tail=1)
+        render._run_ffmpeg = broken
+        try:
+            with self.assertRaises(render.FFmpegFailed):
+                self.render(p)
+        finally:
+            render._run_ffmpeg = real
+
 
 class ModelTest(unittest.TestCase):
     def test_time_parse_format(self):
