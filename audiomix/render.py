@@ -281,7 +281,10 @@ def _run_ffmpeg(cmd: List[str], total: float, progress: Optional[ProgressCb], st
     if cancel is not None and cancel.is_set():
         raise Cancelled("Отменено")
     if proc.returncode != 0:
-        tail = "\n".join(err.strip().splitlines()[-12:])
+        lines = err.strip().splitlines()
+        # сообщения фильтров/кодеков (в квадратных скобках) — самое полезное для диагностики
+        notes = [ln for ln in lines if ln.lstrip().startswith("[") and "@" in ln]
+        tail = "\n".join((notes[-14:] or lines[-12:]))
         raise RenderError(f"Ошибка ffmpeg (код {proc.returncode}):\n{tail}")
     return err
 

@@ -38,6 +38,8 @@ def selftest() -> int:
         if abs(dur_out - 7.0) > 0.1:
             print("НЕВЕРНАЯ ДЛИНА")
             return 1
+    if not matrix_test(ff, tmp, fmts):
+        return 1
     if "--quick" not in sys.argv and not long_test(ff, tmp, fmts):
         return 1
     import audiomix.server as server
@@ -45,6 +47,86 @@ def selftest() -> int:
     import webview  # noqa: F401  # отдельное окно должно быть в сборке
     print("SELFTEST OK")
     return 0
+
+
+def matrix_test(ff, tmp, fmts) -> bool:
+    """Много разных проектов: каждая настройка — отдельно, чтобы видеть, что именно ломается."""
+    import subprocess
+
+    from audiomix import ffmpeg_tools, render
+    from audiomix.model import ROLE_VOICE, Clip, Project, Track
+
+    def mk(name, expr, dur, ch):
+        path = os.path.join(tmp, name)
+        subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"aevalsrc={expr}:s=44100:d={dur}", "-ac", str(ch),
+                        "-c:a", "libmp3lame", "-b:a", "128k", path], check=True)
+        return Clip(path, name, ffmpeg_tools.probe(path)["duration"])
+
+    speech = "0.4*sin(2*PI*220*t)*gt(sin(2*PI*0.7*t)\\,0)"
+    v = mk("mv.mp3", speech, 60, 1)
+    v2 = mk("mv2.mp3", speech, 20, 1)
+    m_long = mk("ml.mp3", "0.3*sin(2*PI*330*t)", 95, 2)
+    m_short = mk("ms.mp3", "0.3*sin(2*PI*392*t)", 17.3, 2)
+    m_mono = mk("mm.mp3", "0.3*sin(2*PI*262*t)", 23.1, 1)
+
+    def C(c, **kw):
+        return Clip(c.path, c.name, c.duration, **kw)
+
+    def voice(**kw):
+        return Track(clips=kw.pop("clips", None) or [C(v)], role=ROLE_VOICE, **kw)
+
+    def music(clips, **kw):
+        base = dict(volume_db=-14, fade_in=1.5, fade_out=3, loop=True, crossfade=2.0)
+        base.update(kw)
+        return Track(clips=clips, **base)
+
+    cases = {
+        "музыка длиннее голоса, без повтора": [voice(), music([C(m_long)], loop=False)],
+        "музыка длиннее голоса, повтор вкл.": [voice(), music([C(m_long)])],
+        "короткая музыка по кругу": [voice(), music([C(m_short)])],
+        "моно музыка по кругу": [voice(), music([C(m_mono)])],
+        "повтор без стыка": [voice(), music([C(m_short)], loop_crossfade=0)],
+        "музыка кончается раньше, без повтора": [voice(), music([C(m_short)], loop=False)],
+        "три файла музыки с переходом": [voice(), music([C(m_short), C(m_mono), C(m_short)])],
+        "обрезка и сдвиг голоса": [voice(offset=3, fade_in=0.5, clips=[C(v, trim_start=2.5, trim_end=50)]),
+                                   music([C(m_long, trim_start=4)], loop=False)],
+        "голос из двух файлов с паузой": [voice(clips=[C(v), C(v2, gap=1.5)]), music([C(m_short)])],
+        "только голос": [voice()],
+        "только музыка": [music([C(m_long)], loop=False)],
+    }
+    variants = {
+        "": {},
+        "общие фейды": dict(master_fade_in=2, master_fade_out=4, master_volume_db=-2),
+        "без приглушения и лимитера": dict(ducking=False, limiter=False),
+        "нормализация": dict(normalize=True),
+        "по самой длинной": dict(length_mode="longest"),
+    }
+    ok = True
+    n = 0
+    for cname, tracks in cases.items():
+        for vname, extra in variants.items():
+            if vname and cname not in ("музыка длиннее голоса, без повтора", "короткая музыка по кругу",
+                                       "обрезка и сдвиг голоса"):
+                continue
+            kw = dict(tail=2, ducking=True)
+            kw.update(extra)
+            p = Project(tracks=tracks, **kw)
+            name = cname + (f" + {vname}" if vname else "")
+            for key, q, rate, ch in (("mp3", 4, 44100, 1), ("wav", 0, 48000, 2)):
+                n += 1
+                out = os.path.join(tmp, f"m{n}.{fmts[key].ext}")
+                try:
+                    render.export(p, out, fmts[key], q, sample_rate=rate, channels=ch)
+                    got = ffmpeg_tools.probe(out)["duration"]
+                    bad = abs(got - p.mix_length()) > 0.1
+                    print(f"{'НЕВЕРНАЯ ДЛИНА' if bad else 'ok'}: {name} [{key}] {got:.2f}/{p.mix_length():.2f}")
+                    ok = ok and not bad
+                except Exception as e:  # noqa: BLE001
+                    ok = False
+                    print(f"ОШИБКА: {name} [{key}]\n{e}")
+                    print("ГРАФ:\n" + render.build_graph(p).filter)
+    return ok
 
 
 def long_test(ff, tmp, fmts) -> bool:
