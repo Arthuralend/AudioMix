@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import re
 import subprocess
@@ -16,6 +17,11 @@ from .formats import Format
 from .model import DUCK_PRESETS, ROLE_VOICE, Project, Track
 
 INTERNAL_RATE = 48000
+
+
+def _smp(sec: float) -> int:
+    """Секунды -> число отсчётов на внутренней частоте."""
+    return max(0, int(round(sec * INTERNAL_RATE)))
 
 
 def _f(x: float) -> str:
@@ -64,63 +70,77 @@ def _track_chains(ti: int, t: Track, mix_end: float,
         return None
     need = lay if t.loop else [x for x in lay if x[1] < length - 1e-4] or lay[:1]
     chains: List[str] = []
-    parts_out: List[Tuple[str, object, float]] = []
-    for j, (c, _start, seg, xf) in enumerate(need):
+    n_need = len(need)
+    seq = t.segment_length
+
+    # Каждый фрагмент: ровно нужное число отсчётов (недостающее добивается тишиной —
+    # длительность mp3 по заголовку бывает неточной), плавные переходы — afade,
+    # место в цепочке — adelay. Склейка — amix: без acrossfade/concat, которые
+    # в новых сборках ffmpeg капризничают на конце потока.
+    labels: List[str] = []
+    for j, (c, start, seg, xf) in enumerate(need):
         k = len(inputs)
         inputs.append(["-i", c.path])
+        n = _smp(seg)
         parts = []
         if _channels(c.path) == 1:
             # моно -> одинаково в оба канала (без штатного ослабления на 3 дБ)
             parts.append("pan=stereo|c0=c0|c1=c0")
         parts += [
             f"aformat=sample_fmts=fltp:sample_rates={INTERNAL_RATE}:channel_layouts=stereo",
-            f"atrim=start={_f(c.trim_start)}:end={_f(c.trim_start + seg)}",
+            f"atrim=start_sample={_smp(c.trim_start)}:end_sample={_smp(c.trim_start) + n}",
             "asetpts=PTS-STARTPTS",
+            f"apad=whole_len={n}", f"atrim=end_sample={n}",
         ]
         if abs(c.gain_db) > 1e-6:
             parts.append(f"volume={_f(c.gain_db)}dB")
+        xf_out = need[j + 1][3] if j + 1 < n_need else 0.0
+        if xf > 0.005:
+            parts.append(f"afade=t=in:ss=0:ns={_smp(xf)}:curve=qsin")
+        if xf_out > 0.005:
+            parts.append(f"afade=t=out:ss={n - _smp(xf_out)}:ns={_smp(xf_out)}:curve=qsin")
+        if j > 0 and _smp(start) > 0:
+            parts.append(f"adelay=delays={_smp(start)}S:all=1")
         lab = f"t{ti}c{j}"
         chains.append(f"[{k}:a]" + ",".join(parts) + f"[{lab}]")
-        parts_out.append((lab, c, xf))
-
-    # фрагменты один за другим
-    cur = parts_out[0][0]
-    for j in range(1, len(parts_out)):
-        lab, c, xf = parts_out[j]
-        out = f"t{ti}s{j}"
-        if c.gap > 0:
-            chains.append(f"[{cur}]apad=pad_dur={_f(c.gap)}[{out}p]")
-            chains.append(f"[{out}p][{lab}]concat=n=2:v=0:a=1[{out}]")
-        elif xf > 0.005:
-            chains.append(f"[{cur}][{lab}]acrossfade=d={_f(xf)}:c1=qsin:c2=qsin[{out}]")
-        else:
-            chains.append(f"[{cur}][{lab}]concat=n=2:v=0:a=1[{out}]")
-        cur = out
+        labels.append(f"[{lab}]")
+    if len(labels) == 1:
+        cur = labels[0][1:-1]
+    else:
+        cur = f"t{ti}seq"
+        n_seq = _smp(seq)
+        chains.append("".join(labels) + f"amix=inputs={len(labels)}:duration=longest:"
+                      f"dropout_transition=0:normalize=0,apad=whole_len={n_seq},"
+                      f"atrim=end_sample={n_seq}[{cur}]")
 
     # повтор всей цепочки до конца микса, с плавным стыком
-    seq = t.segment_length
     if t.loop and length > seq + 1e-3:
         x = t.loop_seam()
         L = f"t{ti}l"
+        n_seq = _smp(seq)
         if x >= 0.02:
-            body = seq - x
+            nx = _smp(x)
+            body = n_seq - nx            # повторяемая часть: [x, seq) + плавный стык с [0, x)
+            reps = int(math.ceil((_smp(length) - nx) / body)) + 1
             chains += [
-                f"[{cur}]asplit=4[{L}a][{L}b][{L}c][{L}d]",
-                f"[{L}a]atrim=end={_f(x)}[{L}intro]",
-                f"[{L}b]atrim=start={_f(x)}:end={_f(seq - x)},asetpts=PTS-STARTPTS[{L}mid]",
-                f"[{L}c]atrim=start={_f(seq - x)},asetpts=PTS-STARTPTS[{L}tail]",
-                f"[{L}d]atrim=end={_f(x)}[{L}head]",
-                # конец цепочки плавно перетекает в её начало
-                f"[{L}tail][{L}head]acrossfade=d={_f(x - 0.005)}:c1=qsin:c2=qsin[{L}xf]",
-                f"[{L}mid][{L}xf]concat=n=2:v=0:a=1,"
-                f"aloop=loop=-1:size={int((body + 1) * INTERNAL_RATE)}[{L}body]",
-                f"[{L}intro][{L}body]concat=n=2:v=0:a=1[{L}]",
+                f"[{cur}]asplit=3[{L}a][{L}b][{L}c]",
+                f"[{L}a]atrim=end_sample={nx}[{L}intro]",
+                f"[{L}b]atrim=start_sample={nx},asetpts=PTS-STARTPTS,"
+                f"afade=t=out:ss={body - nx}:ns={nx}:curve=qsin[{L}m]",
+                f"[{L}c]atrim=end_sample={nx},afade=t=in:ss=0:ns={nx}:curve=qsin,"
+                f"adelay=delays={body - nx}S:all=1[{L}h]",
+                f"[{L}m][{L}h]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
+                f"atrim=end_sample={body},aloop=loop={reps}:size={body + INTERNAL_RATE},"
+                f"adelay=delays={nx}S:all=1[{L}r]",
+                f"[{L}intro][{L}r]amix=inputs=2:duration=longest:dropout_transition=0:"
+                f"normalize=0[{L}]",
             ]
         else:
-            chains.append(f"[{cur}]aloop=loop=-1:size={int((seq + 1) * INTERNAL_RATE)}[{L}]")
+            reps = int(math.ceil(_smp(length) / n_seq)) + 1
+            chains.append(f"[{cur}]aloop=loop={reps}:size={n_seq + INTERNAL_RATE}[{L}]")
         cur = L
 
-    post = [f"atrim=end={_f(length)}", "asetpts=PTS-STARTPTS"]
+    post = [f"atrim=end_sample={_smp(length)}", "asetpts=PTS-STARTPTS"]
     if abs(t.volume_db) > 1e-6:
         post.append(f"volume={_f(t.volume_db)}dB")
     fi, fo = t.effective_fades(mix_end)
@@ -129,13 +149,13 @@ def _track_chains(ti: int, t: Track, mix_end: float,
     if fo > 0:
         post.append(f"afade=t=out:st={_f(length - fo)}:d={_f(fo)}:curve={t.fade_curve}")
     if t.offset > 0:
-        post.append(f"adelay=delays={int(round(t.offset * 1000))}:all=1")
+        post.append(f"adelay=delays={_smp(t.offset)}S:all=1")
     chains.append(f"[{cur}]" + ",".join(post) + f"[t{ti}]")
     return chains, f"t{ti}"
 
 
 def _mix(labels: List[str], out: str, length: float) -> str:
-    pad = f"apad=whole_dur={_f(length)},atrim=end={_f(length)}"
+    pad = f"apad=whole_len={_smp(length)},atrim=end_sample={_smp(length)}"
     if len(labels) == 1:
         return f"{labels[0]}{pad}[{out}]"
     return (f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:"
@@ -176,7 +196,7 @@ def build_graph(project: Project, *, start: float = 0.0, master: bool = True,
         chains.append(f"[mmix][vsc]sidechaincompress=threshold={thr}:ratio={ratio}:"
                       f"attack=15:release=450:knee=4:makeup=1[mduck]")
         chains.append("[vout][mduck]amix=inputs=2:duration=longest:dropout_transition=0:"
-                      f"normalize=0,atrim=end={_f(length)}[mix]")
+                      f"normalize=0,atrim=end_sample={_smp(length)}[mix]")
     else:
         chains.append(_mix(voices + musics, "mix", length))
 
