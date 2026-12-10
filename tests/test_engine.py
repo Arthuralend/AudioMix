@@ -246,6 +246,39 @@ class ServerTest(unittest.TestCase):
                                          {"X-Token": "tok"})
             with self.assertRaises(urllib.error.HTTPError):
                 urllib.request.urlopen(req)
+
+            # пакетная обработка: две записи голоса + музыка по кругу
+            def upload(path, name):
+                with open(path, "rb") as f:
+                    r = urllib.request.Request(base + "/api/upload", f.read(),
+                                               {"X-Token": "tok", "X-File-Name": name})
+                return json.load(urllib.request.urlopen(r))
+
+            def post(path, body):
+                r = urllib.request.Request(base + path, json.dumps(body).encode(), {"X-Token": "tok"})
+                return json.load(urllib.request.urlopen(r))
+
+            src2 = os.path.join(tmp, "v2.wav")
+            gen(src2, "0.3*sin(2*PI*700*t)", 3)
+            mus = os.path.join(tmp, "m.wav")
+            gen(mus, "0.3*sin(2*PI*300*t)", 1.2, channels=2)
+            v2 = upload(src2, "voice2.wav")
+            m = upload(mus, "music.wav")
+            tmpl = {"tracks": [], "tail": 1, "ducking": True}
+            with self.assertRaises(urllib.error.HTTPError):   # нет музыки
+                post("/api/batch", {"project": tmpl, "voices": [up], "format": "mp3"})
+            r = post("/api/batch", {"project": tmpl, "voices": [up, v2], "music": [m],
+                                    "format": "mp3", "quality": 4, "rate": 44100, "channels": 1})
+            for _ in range(200):
+                st = json.load(urllib.request.urlopen(f"{base}/api/batch/{r['id']}?t=tok"))
+                if st["done"]:
+                    break
+                threading.Event().wait(0.1)
+            self.assertEqual([i["state"] for i in st["items"]], ["ok", "ok"], st)
+            durs = [ffmpeg_tools.probe(i["path"])["duration"] for i in st["items"]]
+            self.assertAlmostEqual(durs[0], 3.0, delta=0.1)
+            self.assertAlmostEqual(durs[1], 4.0, delta=0.1)
+            self.assertTrue(st["items"][1]["path"].endswith("voice2_mix.mp3"))
             srv.shutdown()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

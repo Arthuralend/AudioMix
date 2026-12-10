@@ -1132,10 +1132,18 @@ function laneAt(e) {
 window.addEventListener("dragenter", (e) => { if ([...e.dataTransfer.types].includes("Files")) { dragDepth++; document.body.classList.add("dragging"); } });
 window.addEventListener("dragleave", () => {
   dragDepth = Math.max(0, dragDepth - 1);
-  if (!dragDepth) { document.body.classList.remove("dragging"); S.dropLane = null; draw(); }
+  if (!dragDepth) {
+    document.body.classList.remove("dragging"); S.dropLane = null; draw();
+    $("bxMusicBox").classList.remove("drop"); $("bxVoiceBox").classList.remove("drop");
+  }
 });
 window.addEventListener("dragover", (e) => {
   e.preventDefault();
+  if (!$("batchModal").hidden) {
+    const m = $("bxMusicBox").contains(e.target);
+    $("bxMusicBox").classList.toggle("drop", m); $("bxVoiceBox").classList.toggle("drop", !m);
+    return;
+  }
   const lane = laneAt(e);
   if (lane !== S.dropLane) {
     S.dropLane = lane; draw();
@@ -1147,6 +1155,12 @@ window.addEventListener("dragover", (e) => {
 });
 window.addEventListener("drop", (e) => {
   e.preventDefault(); dragDepth = 0; document.body.classList.remove("dragging", "drop-lane");
+  if (!$("batchModal").hidden) {
+    const m = $("bxMusicBox").contains(e.target);
+    $("bxMusicBox").classList.remove("drop"); $("bxVoiceBox").classList.remove("drop");
+    bxAdd([...e.dataTransfer.files], m ? "m" : "v");
+    return;
+  }
   const lane = laneAt(e); S.dropLane = null;
   const files = [...e.dataTransfer.files];
   const proj = files.find((f) => /\.amix$/i.test(f.name));
@@ -1164,6 +1178,7 @@ document.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName) && ae.type !== "range" && ae.type !== "checkbox";
   const mod = e.ctrlKey || e.metaKey;
   if (!$("exportModal").hidden) { if (e.key === "Escape") closeExport(); return; }
+  if (!$("batchModal").hidden) { if (e.key === "Escape") closeBatch(); return; }
   if (mod && e.key.toLowerCase() === "z" && !typing) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.key.toLowerCase() === "y" && !typing) { e.preventDefault(); redo(); return; }
   if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); saveProject(); return; }
@@ -1280,6 +1295,147 @@ async function pollJob() {
     dl.setAttribute("download", st.name);
   }
   $("exFolder").onclick = () => post("/api/open-folder", { path: st.path }).catch((e) => toast(e.message, "err"));
+}
+
+// ------------------------------------------------------------------ пакетная обработка
+const BX = { voices: [], music: [], fmt: null, rate: 48000, ch: 2, id: null, folder: "" };
+const XICON = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+function projMusic() { return S.p.tracks.filter((t) => t.role !== "voice" && !t.muted && segLen(t) > 0); }
+function projVoice() { return S.p.tracks.find((t) => t.role === "voice" && !t.muted); }
+
+$("btnBatch").onclick = openBatch;
+function openBatch() {
+  if (!S.info) return toast("Программа ещё запускается, попробуйте через секунду.", "err");
+  if (!S.info.ffmpeg) return toast(S.info.error, "err", 9000);
+  stop();
+  const pr = prefs();
+  const fmts = S.info.formats;
+  $("bxFormat").innerHTML = fmts.map((f) => `<option value="${f.key}">${SHORT[f.key] || f.key} — ${esc(f.label)}</option>`).join("");
+  bxSelectFormat(fmts.find((f) => f.key === pr.format) ? pr.format : fmts[0].key, pr.quality);
+  BX.rate = pr.rate || 48000; BX.ch = pr.ch || 2;
+  bxRenderRates(); setSeg("bxCh", BX.ch);
+  $("bxWhere").textContent = BX.folder ? "" : "Файлы появятся в папке: " + S.info.exports;
+  document.body.classList.add("batch-open");
+  $("batchModal").hidden = false;
+  bxRender();
+}
+function bxSelectFormat(key, quality) {
+  const f = S.info.formats.find((x) => x.key === key);
+  BX.fmt = f; $("bxFormat").value = key;
+  $("bxQuality").innerHTML = f.qualities.map((q, i) => `<option value="${i}">${esc(q)}</option>`).join("");
+  $("bxQuality").value = String(quality != null && quality < f.qualities.length ? quality : f.default);
+  bxRenderRates();
+}
+function bxRenderRates() {
+  const f = BX.fmt; if (!f) return;
+  if (!f.rates.includes(BX.rate)) BX.rate = f.rates.includes(48000) ? 48000 : f.rates[0];
+  $("bxRate").innerHTML = f.rates.map((r) => `<button data-v="${r}">${(r / 1000).toString().replace(".", ",")} кГц</button>`).join("");
+  setSeg("bxRate", BX.rate);
+}
+$("bxFormat").addEventListener("change", (e) => bxSelectFormat(e.target.value));
+bindSeg("bxRate", (v) => { BX.rate = +v; setSeg("bxRate", v); });
+bindSeg("bxCh", (v) => { BX.ch = +v; setSeg("bxCh", v); });
+
+function bxRow(it, j, kind, status) {
+  const st = status ? status.state : "";
+  const sub = status
+    ? ({ wait: "в очереди", run: `сводится… ${Math.round(status.progress * 100)}%`, ok: "готово",
+         error: status.error.split("\n")[0], skip: "пропущено" }[st] || "")
+    : "";
+  const mark = st === "ok" ? "✓" : st === "error" ? "!" : String(j + 1);
+  return `<div class="bx-row ${st}" data-j="${j}" data-kind="${kind}" title="${esc(status && status.error ? status.error : it.name)}">
+    <span class="st">${mark}</span>
+    <div class="nm">${esc(it.name)}${sub ? `<small>${esc(sub)}</small>` : ""}</div>
+    <span class="du">${fmt(it.duration, false)}</span>
+    ${BX.id ? "<span></span>" : `<button data-act="del" title="Убрать">${XICON}</button>`}
+    ${st === "run" ? `<i class="pb" style="width:${(status.progress * 100).toFixed(1)}%"></i>` : ""}
+  </div>`;
+}
+function bxRender(status) {
+  const items = status ? status.items : null;
+  $("bxVoices").innerHTML = BX.voices.map((v, j) => bxRow(v, j, "v", items && items[j])).join("");
+  $("bxMusic").innerHTML = BX.music.map((m, j) => bxRow(m, j, "m")).join("");
+  $("bxVoiceEmpty").hidden = BX.voices.length > 0;
+  const total = BX.voices.reduce((a, v) => a + (v.duration || 0), 0);
+  $("bxVoiceCount").textContent = BX.voices.length ? `${BX.voices.length} шт. · ${fmt(total, false)}` : "";
+  const pm = projMusic();
+  $("bxMusicEmpty").innerHTML = BX.music.length ? "" : pm.length
+    ? `Будет использована музыка из проекта:<br><b>${esc(pm.map((t) => t.name).join(", "))}</b><br><small>или добавьте другую сюда</small>`
+    : "Перетащите сюда фоновую музыку<br><small>несколько файлов зазвучат один за другим</small>";
+  const v = projVoice(), m = pm[0];
+  const parts = [];
+  parts.push(v ? `голос ${sign(v.volume_db) || "0"} дБ${v.offset ? `, начинается с ${fmt(v.offset)}` : ""}` : "голос 0 дБ");
+  const mv = m ? m.volume_db : -14;
+  parts.push(`музыка ${sign(mv) || "0"} дБ, fade ${m ? +m.fade_in.toFixed(1) : 1.5}/${m ? +m.fade_out.toFixed(1) : 3} с` +
+             (!m || m.loop ? ", по кругу" : ""));
+  parts.push(`хвост ${+S.p.tail.toFixed(1)} с`);
+  if (S.p.ducking) parts.push("приглушение музыки под голос");
+  if (S.p.normalize) parts.push(`нормализация ${S.p.target_lufs} LUFS`);
+  $("bxNote").innerHTML = `Настройки берутся из текущего проекта: ${esc(parts.join(" · "))}. ` +
+    "Чтобы их поменять, закройте окно и настройте проект на одной записи.";
+  const running = !!BX.id;
+  $("bxGo").disabled = running || !BX.voices.length || (!BX.music.length && !pm.length);
+  $("bxAddVoice").disabled = $("bxAddMusic").disabled = running;
+  $("bxCancel").textContent = running ? "Остановить" : "Закрыть";
+}
+$("batchModal").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-act=del]"); if (!b || BX.id) return;
+  const row = b.closest(".bx-row");
+  (row.dataset.kind === "v" ? BX.voices : BX.music).splice(+row.dataset.j, 1);
+  bxRender();
+});
+$("bxAddVoice").onclick = () => $("bxVoiceInput").click();
+$("bxAddMusic").onclick = () => $("bxMusicInput").click();
+$("bxVoiceInput").addEventListener("change", (e) => { const f = [...e.target.files]; e.target.value = ""; bxAdd(f, "v"); });
+$("bxMusicInput").addEventListener("change", (e) => { const f = [...e.target.files]; e.target.value = ""; bxAdd(f, "m"); });
+async function bxAdd(files, kind) {
+  if (BX.id) return;
+  files = files.filter((f) => !/\.amix$/i.test(f.name));
+  files.sort((a, b) => a.name.localeCompare(b.name, "ru", { numeric: true }));
+  for (const f of files) {
+    try {
+      const info = await uploadOne(f);
+      (kind === "v" ? BX.voices : BX.music).push({ path: info.path, name: info.name, duration: info.duration });
+      bxRender();
+    } catch (e) { toast(`${f.name}: ${e.message}`, "err", 7000); }
+  }
+}
+function closeBatch() {
+  if (BX.id) return;
+  $("batchModal").hidden = true; document.body.classList.remove("batch-open");
+}
+$("bxClose").onclick = closeBatch;
+$("bxCancel").onclick = () => { if (BX.id) post(`/api/batch/${BX.id}/cancel`); else closeBatch(); };
+$("bxFolder").onclick = () => post("/api/open-folder", { path: BX.folder }).catch((e) => toast(e.message, "err"));
+$("bxGo").onclick = async () => {
+  const f = BX.fmt, q = +$("bxQuality").value;
+  savePrefs({ format: f.key, quality: q, rate: EX.rate = BX.rate, ch: EX.ch = BX.ch });
+  $("bxGo").disabled = true;
+  try {
+    const r = await post("/api/batch", {
+      project: projectPayload(), voices: BX.voices, music: BX.music, format: f.key, quality: q,
+      rate: BX.rate, channels: BX.ch, metadata: { artist: prefs().artist || "" },
+    });
+    BX.id = r.id; BX.folder = r.folder;
+    $("bxProgress").hidden = false; $("bxFolder").hidden = true;
+    $("bxWhere").textContent = "Папка: " + r.folder;
+    bxPoll();
+  } catch (e) { toast(e.message, "err", 9000); bxRender(); }
+};
+async function bxPoll() {
+  const id = BX.id; if (!id) return;
+  let st;
+  try { st = await api(`/api/batch/${id}`); } catch (e) { setTimeout(bxPoll, 700); return; }
+  const n = st.items.length, ok = st.items.filter((i) => i.state === "ok").length;
+  const errs = st.items.filter((i) => i.state === "error").length;
+  $("bxBar").style.width = (st.progress * 100).toFixed(1) + "%";
+  $("bxStage").textContent = st.done ? `Готово: ${ok} из ${n}` + (errs ? `, с ошибкой: ${errs}` : "")
+    : `${st.current + 1} из ${n}: ${st.items[st.current] ? st.items[st.current].name : ""} · всего ${Math.round(st.progress * 100)}%`;
+  if (!st.done) { bxRender(st); setTimeout(bxPoll, 400); return; }
+  BX.id = null; bxRender(st);
+  $("bxFolder").hidden = ok === 0;
+  toast(errs ? `Пакет: готово ${ok} из ${n}. Наведите на строку с «!», чтобы увидеть ошибку.` : `Пакет готов: ${ok} файл(ов).`,
+        errs ? "err" : "ok", 6000);
 }
 
 // ------------------------------------------------------------------ старт

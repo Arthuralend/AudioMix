@@ -21,11 +21,11 @@ import uuid
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import __version__, ffmpeg_tools, formats, render
-from .model import Project
+from . import __version__, batch, ffmpeg_tools, formats, render
+from .model import Clip, Project
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
@@ -63,6 +63,7 @@ class State:
         self.media = os.path.join(self.base, "media")
         self.exports = os.path.join(self.base, "exports")
         self.jobs: Dict[str, Job] = {}
+        self.batches: Dict[str, batch.Batch] = {}
         self.previews: Dict[str, tuple] = {}
         self.preview_proc: Optional[subprocess.Popen] = None
         self.lock = threading.Lock()
@@ -137,6 +138,8 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/stream/"):
                 name = path.rsplit("/", 1)[1]
                 return self._stream(name.split(".")[0], raw=name.endswith(".pcm"))
+            if path.startswith("/api/batch/"):
+                return self._batch_status(path.rsplit("/", 1)[-1])
             if path.startswith("/api/job/"):
                 return self._job_status(path.rsplit("/", 1)[1])
             if path.startswith("/api/download/"):
@@ -161,6 +164,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True})
             if path == "/api/export":
                 return self._export()
+            if path == "/api/batch":
+                return self._batch()
+            if path.startswith("/api/batch/") and path.endswith("/cancel"):
+                b = self.st.batches.get(path.split("/")[3])
+                if b:
+                    b.cancel.set()
+                return self._json({"ok": True})
             if path.startswith("/api/job/") and path.endswith("/cancel"):
                 job = self.st.jobs.get(path.split("/")[3])
                 if job:
@@ -350,6 +360,54 @@ class Handler(BaseHTTPRequestHandler):
 
         threading.Thread(target=run, daemon=True).start()
         self._json({"id": jid})
+
+    def _clips_from(self, items) -> List[Clip]:
+        out = []
+        for d in items or []:
+            path = str(d.get("path", ""))
+            name = str(d.get("name") or os.path.basename(path))
+            if not self.st.check_media(path):
+                raise render.RenderError(f"Файл «{name}» не найден в рабочей папке AudioMix. "
+                                         f"Добавьте его заново.")
+            out.append(Clip(path=path, name=name, duration=float(d.get("duration") or 0)))
+        return out
+
+    def _batch(self) -> None:
+        body = self._body_json()
+        template = self.st.project_from(body["project"])
+        voices = self._clips_from(body.get("voices"))
+        music = self._clips_from(body.get("music")) or None
+        if not voices:
+            return self._error("Добавьте записи голоса для пакетной обработки.")
+        for v in voices:   # заранее проверяем, что из каждой записи получится проект
+            batch.make_project(template, v, music)
+        fmts = formats.available_formats()
+        fmt = fmts[body["format"]]
+        quality = int(body.get("quality", fmt.default_quality))
+        rate = int(body.get("rate", 48000))
+        if rate not in fmt.sample_rates:
+            rate = fmt.sample_rates[-1]
+        channels = 1 if int(body.get("channels", 2)) == 1 else 2
+        meta = {k: str(v) for k, v in (body.get("metadata") or {}).items() if v}
+        folder = os.path.join(self.st.exports, "Пакет " + time.strftime("%Y-%m-%d %H-%M-%S"))
+        b = batch.Batch(items=[batch.Item(name=v.name) for v in voices], folder=folder)
+        bid = uuid.uuid4().hex[:12]
+        self.st.batches[bid] = b
+        threading.Thread(target=batch.run, daemon=True,
+                         args=(b, template, voices, music, fmt, quality),
+                         kwargs=dict(sample_rate=rate, channels=channels, metadata=meta)).start()
+        self._json({"id": bid, "folder": folder})
+
+    def _batch_status(self, bid: str) -> None:
+        b = self.st.batches.get(bid)
+        if not b:
+            return self._error("нет задачи", 404)
+        self._json({
+            "progress": b.progress, "folder": b.folder, "current": b.current,
+            "done": all(i.state in ("ok", "error", "skip") for i in b.items),
+            "items": [{"name": i.name, "state": i.state, "error": i.error, "path": i.path,
+                       "progress": i.progress} for i in b.items],
+        })
 
     def _job_status(self, jid: str) -> None:
         job = self.st.jobs.get(jid)

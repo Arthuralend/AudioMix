@@ -46,6 +46,10 @@
       <button class="ghost-btn" id="btnOpen">Открыть</button>
       <button class="ghost-btn" id="btnSave">Сохранить</button>
     </div>
+    <button class="ghost-btn batch-btn" id="btnBatch" title="Много записей голоса с одной музыкой — сразу в готовые файлы">
+      <svg viewBox="0 0 24 24"><path d="M4 7h11M4 12h11M4 17h7"/><path d="m16 14 3 3 3-3M19 8v9"/></svg>
+      Пакет
+    </button>
     <button class="primary-btn" id="btnExport">
       <svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
       Экспорт
@@ -298,6 +302,51 @@
     </div>
   </div>
 </div>
+
+<div class="modal" id="batchModal" hidden>
+  <div class="modal-card glass wide">
+    <div class="card-head">
+      <div class="card-title"><h2>Пакетная обработка</h2>
+        <span class="hint">каждая запись голоса + фоновая музыка → отдельный готовый файл, по очереди</span></div>
+      <button class="icon-btn sm" id="bxClose" title="Закрыть"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div class="bx-cols">
+      <div class="bx-box" id="bxVoiceBox">
+        <div class="bx-head"><b>Записи голоса</b><span class="hint" id="bxVoiceCount"></span>
+          <button class="accent-btn sm" id="bxAddVoice"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Добавить</button></div>
+        <div class="bx-list" id="bxVoices"></div>
+        <div class="bx-empty" id="bxVoiceEmpty">Перетащите сюда файлы голоса<br><small>или нажмите «Добавить» — можно выбрать сразу много</small></div>
+      </div>
+      <div class="bx-box music" id="bxMusicBox">
+        <div class="bx-head"><b>Фоновая музыка</b><span class="hint">по кругу</span>
+          <button class="accent-btn sm" id="bxAddMusic"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Добавить</button></div>
+        <div class="bx-list" id="bxMusic"></div>
+        <div class="bx-empty" id="bxMusicEmpty"></div>
+      </div>
+    </div>
+    <div class="bx-note" id="bxNote"></div>
+    <div class="grid2 bx-fmt">
+      <div class="field"><label>Формат</label><select class="select" id="bxFormat"></select></div>
+      <div class="field"><label>Качество</label><select class="select" id="bxQuality"></select></div>
+      <div class="field"><label>Частота дискретизации</label><div class="seg" id="bxRate"></div></div>
+      <div class="field"><label>Каналы</label>
+        <div class="seg" id="bxCh"><button data-v="2">Стерео</button><button data-v="1">Моно</button></div></div>
+    </div>
+    <div class="progress" id="bxProgress" hidden>
+      <div class="bar"><i id="bxBar"></i></div>
+      <div class="stage" id="bxStage"></div>
+    </div>
+    <div class="modal-actions">
+      <span class="hint" id="bxWhere"></span>
+      <button class="ghost-btn" id="bxFolder" hidden>Открыть папку</button>
+      <button class="ghost-btn" id="bxCancel">Закрыть</button>
+      <button class="primary-btn" id="bxGo">
+        <svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg> Сделать все</button>
+    </div>
+  </div>
+</div>
+<input type="file" id="bxVoiceInput" multiple accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.aif,.aiff,.wma,.mp4,.mov" hidden>
+<input type="file" id="bxMusicInput" multiple accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.aif,.aiff,.wma,.mp4,.mov" hidden>
 
 <script src="/static/app.js"></script>
 </body>
