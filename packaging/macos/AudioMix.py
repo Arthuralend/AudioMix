@@ -153,11 +153,14 @@ def long_test(ff, tmp, fmts) -> bool:
     voice = Track(clips=[Clip(v1, "v1", d1), Clip(v2, "v2", d2)], role=ROLE_VOICE, fade_out=1)
     music = Track(clips=[Clip(m1, "m1", e1), Clip(m2, "m2", e2)], volume_db=-14, fade_in=1.5,
                   fade_out=3, loop=True, crossfade=2.0)
-    p = Project(tracks=[voice, music], tail=2, ducking=True)
-    want = p.mix_length()
+    m3, e3 = mk("music_long.mp3", "0.3*sin(2*PI*330*t)", 48 * 60, 2, 48000)
+    big = Track(clips=[Clip(m3, "m3", e3)], volume_db=-14, fade_in=1.5, fade_out=3, loop=True)
     ok = True
-    for key, q, rate, ch, norm in (("mp3", 4, 44100, 1, False), ("aac", 1, 48000, 2, True)):
-        p.normalize = norm
+    for key, q, rate, ch, norm, bg in (("mp3", 4, 44100, 1, False, music),
+                                       ("aac", 1, 48000, 2, True, music),
+                                       ("mp3", 4, 44100, 1, False, big)):
+        p = Project(tracks=[voice, bg], tail=2, ducking=True, normalize=norm)
+        want = p.mix_length()
         out = os.path.join(tmp, "long." + fmts[key].ext)
         t0 = time.time()
         try:
@@ -167,7 +170,7 @@ def long_test(ff, tmp, fmts) -> bool:
             ok = False
             continue
         got = ffmpeg_tools.probe(out)["duration"]
-        print(f"долгий микс {key}: {got:.2f} с (нужно {want:.2f}), {time.time() - t0:.0f} с")
+        print(f"долгий микс {key}{' (музыка 48 мин по кругу)' if bg is big else ''}: {got:.2f} с (нужно {want:.2f}), {time.time() - t0:.0f} с")
         if abs(got - want) > 0.2:
             print("НЕВЕРНАЯ ДЛИНА")
             ok = False

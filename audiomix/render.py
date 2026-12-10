@@ -67,28 +67,19 @@ def _channels(path: str) -> int:
         return 0
 
 
-def _track_chains(ti: int, t: Track, mix_end: float,
-                  inputs: List[List[str]]) -> Optional[Tuple[List[str], str]]:
-    """Фильтры одной дорожки: фрагменты подряд -> повтор -> громкость, фейды, сдвиг."""
-    length = t.play_length(mix_end)
-    if length <= 0.0005:
-        return None
-    lay = t.layout()
-    if not lay:
-        return None
-    need = lay if t.loop else [x for x in lay if x[1] < length - 1e-4] or lay[:1]
-    chains: List[str] = []
-    n_need = len(need)
-    seq = t.segment_length
+# Повтор по кругу через aloop держит всю цепочку в памяти; на длинной музыке
+# (≈ час) ffmpeg не может вырастить буфер и падает с «Invalid argument».
+# Поэтому aloop — только для коротких цепочек, длинные перечитываются с диска.
+LOOP_BUFFER_MAX = 8 * 60 * INTERNAL_RATE
 
-    # Каждый фрагмент: ровно нужное число отсчётов (недостающее добивается тишиной —
-    # длительность mp3 по заголовку бывает неточной), плавные переходы — afade,
-    # место в цепочке — adelay. Склейка — amix: без acrossfade/concat, которые
-    # в новых сборках ffmpeg капризничают на конце потока.
+
+def _seq_chain(prefix: str, need, n_total: int, inputs: List[List[str]],
+               chains: List[str]) -> str:
+    """Цепочка фрагментов подряд длиной ровно n_total отсчётов. Возвращает метку."""
     labels: List[str] = []
     for j, (c, start, seg, xf) in enumerate(need):
         k = len(inputs)
-        inputs.append(["-i", c.path])
+        inputs.append(["-vn", "-i", c.path])
         n = _smp(seg)
         parts = []
         if _channels(c.path) == 1:
@@ -98,54 +89,95 @@ def _track_chains(ti: int, t: Track, mix_end: float,
             f"aformat=sample_fmts=fltp:sample_rates={INTERNAL_RATE}:channel_layouts=stereo",
             f"atrim=start_sample={_smp(c.trim_start)}:end_sample={_smp(c.trim_start) + n}",
             "asetpts=PTS-STARTPTS",
+            # недостающее (длительность mp3 по заголовку бывает неточной) — тишиной
             f"apad=whole_len={n}", f"atrim=end_sample={n}",
         ]
         if abs(c.gain_db) > 1e-6:
             parts.append(f"volume={_f(c.gain_db)}dB")
-        xf_out = need[j + 1][3] if j + 1 < n_need else 0.0
+        xf_out = need[j + 1][3] if j + 1 < len(need) else 0.0
         if xf > 0.005:
             parts.append(f"afade=t=in:ss=0:ns={_smp(xf)}:curve=qsin")
         if xf_out > 0.005:
             parts.append(f"afade=t=out:ss={n - _smp(xf_out)}:ns={_smp(xf_out)}:curve=qsin")
         if j > 0 and _smp(start) > 0:
             parts.append(f"adelay=delays={_smp(start)}S:all=1")
-        lab = f"t{ti}c{j}"
+        lab = f"{prefix}c{j}"
         chains.append(f"[{k}:a]" + ",".join(parts) + f"[{lab}]")
         labels.append(f"[{lab}]")
+    out = f"{prefix}q"
     if len(labels) == 1:
-        cur = labels[0][1:-1]
+        chains.append(f"{labels[0]}apad=whole_len={n_total},atrim=end_sample={n_total}[{out}]")
     else:
-        cur = f"t{ti}seq"
-        n_seq = _smp(seq)
         chains.append("".join(labels) + f"amix=inputs={len(labels)}:duration=longest:"
-                      f"dropout_transition=0:normalize=0,apad=whole_len={n_seq},"
-                      f"atrim=end_sample={n_seq}[{cur}]")
+                      f"dropout_transition=0:normalize=0,apad=whole_len={n_total},"
+                      f"atrim=end_sample={n_total}[{out}]")
+    return out
 
-    # повтор всей цепочки до конца микса, с плавным стыком
-    if t.loop and length > seq + 1e-3:
+
+def _track_chains(ti: int, t: Track, mix_end: float,
+                  inputs: List[List[str]]) -> Optional[Tuple[List[str], str]]:
+    """Фильтры одной дорожки: фрагменты подряд -> повтор -> громкость, фейды, сдвиг."""
+    length = t.play_length(mix_end)
+    if length <= 0.0005:
+        return None
+    lay = t.layout()
+    if not lay:
+        return None
+    chains: List[str] = []
+    seq = t.segment_length
+    n_seq, n_len = _smp(seq), _smp(length)
+    looping = t.loop and length > seq + 1e-3
+    if not looping:
+        need = [x for x in lay if x[1] < length - 1e-4] or lay[:1]
+        cur = _seq_chain(f"t{ti}", need, min(n_seq, n_len), inputs, chains)
+    else:
         x = t.loop_seam()
+        nx = _smp(x) if x >= 0.02 else 0
+        body = n_seq - nx            # повторяемая часть: [x, seq) + плавный стык с [0, x)
+        reps = int(math.ceil((n_len - nx) / body))
         L = f"t{ti}l"
-        n_seq = _smp(seq)
-        if x >= 0.02:
-            nx = _smp(x)
-            body = n_seq - nx            # повторяемая часть: [x, seq) + плавный стык с [0, x)
-            reps = int(math.ceil((_smp(length) - nx) / body)) + 1
-            chains += [
-                f"[{cur}]asplit=3[{L}a][{L}b][{L}c]",
-                f"[{L}a]atrim=end_sample={nx}[{L}intro]",
-                f"[{L}b]atrim=start_sample={nx},asetpts=PTS-STARTPTS,"
-                f"afade=t=out:ss={body - nx}:ns={nx}:curve=qsin[{L}m]",
-                f"[{L}c]atrim=end_sample={nx},afade=t=in:ss=0:ns={nx}:curve=qsin,"
-                f"adelay=delays={body - nx}S:all=1[{L}h]",
-                f"[{L}m][{L}h]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
-                f"atrim=end_sample={body},aloop=loop={reps}:size={body + INTERNAL_RATE},"
-                f"adelay=delays={nx}S:all=1[{L}r]",
-                f"[{L}intro][{L}r]amix=inputs=2:duration=longest:dropout_transition=0:"
-                f"normalize=0[{L}]",
+        head_need = [e for e in lay if _smp(e[1]) < nx] or lay[:1]
+
+        def unit(tag: str, src: str, head: str) -> List[str]:
+            """Одно повторение: [x, seq) цепочки src, конец которого перетекает в начало head."""
+            return [
+                f"[{src}]atrim=start_sample={nx},asetpts=PTS-STARTPTS,"
+                f"afade=t=out:ss={body - nx}:ns={nx}:curve=qsin[{tag}m]",
+                f"[{head}]afade=t=in:ss=0:ns={nx}:curve=qsin,"
+                f"adelay=delays={body - nx}S:all=1[{tag}h]",
+                f"[{tag}m][{tag}h]amix=inputs=2:duration=longest:dropout_transition=0:"
+                f"normalize=0,atrim=end_sample={body}[{tag}]",
             ]
+
+        if n_seq <= LOOP_BUFFER_MAX:
+            cur = _seq_chain(f"t{ti}", lay, n_seq, inputs, chains)
+            if nx:
+                chains.append(f"[{cur}]asplit=3[{L}a][{L}b][{L}c]")
+                chains.append(f"[{L}a]atrim=end_sample={nx}[{L}intro]")
+                chains.append(f"[{L}c]atrim=end_sample={nx}[{L}hd]")
+                chains += unit(f"{L}u", f"{L}b", f"{L}hd")
+                chains.append(f"[{L}u]aloop=loop={reps}:size={body + INTERNAL_RATE},"
+                              f"adelay=delays={nx}S:all=1[{L}r]")
+                chains.append(f"[{L}intro][{L}r]amix=inputs=2:duration=longest:"
+                              f"dropout_transition=0:normalize=0[{L}]")
+            else:
+                chains.append(f"[{cur}]aloop=loop={reps}:size={n_seq + INTERNAL_RATE}[{L}]")
         else:
-            reps = int(math.ceil(_smp(length) / n_seq)) + 1
-            chains.append(f"[{cur}]aloop=loop={reps}:size={n_seq + INTERNAL_RATE}[{L}]")
+            # длинная цепочка: каждое повторение читается с диска заново и идёт следом (concat)
+            parts: List[str] = []
+            if nx:
+                intro = _seq_chain(f"t{ti}i", head_need, nx, inputs, chains)
+                parts.append(intro)
+            for r in range(reps):
+                src = _seq_chain(f"t{ti}r{r}", lay, n_seq, inputs, chains)
+                if nx:
+                    hd = _seq_chain(f"t{ti}h{r}", head_need, nx, inputs, chains)
+                    chains += unit(f"{L}u{r}", src, hd)
+                    parts.append(f"{L}u{r}")
+                else:
+                    parts.append(src)
+            chains.append("".join(f"[{q}]" for q in parts)
+                          + f"concat=n={len(parts)}:v=0:a=1[{L}]")
         cur = L
 
     post = [f"atrim=end_sample={_smp(length)}", "asetpts=PTS-STARTPTS"]

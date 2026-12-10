@@ -170,6 +170,27 @@ class EngineTest(unittest.TestCase):
         self.assertGreater(min(win), 0.25, "провал громкости на стыке повторов")
         del v
 
+    def test_long_loop_reads_from_disk_same_result(self):
+        """Длинная музыка повторяется перечитыванием файла — звук тот же, что и через aloop."""
+        m = Track(clips=[self.clip(self.music), self.clip(self.music, trim_start=0.5)],
+                  role=ROLE_MUSIC, loop=True, loop_crossfade=0.4, crossfade=0.6, volume_db=-3)
+        for seam in (0.4, 0.0):
+            m.loop_crossfade = seam
+            p = Project(tracks=[m], length_mode=LENGTH_MANUAL, manual_length=13.0, limiter=False)
+            a, r = self.render(p, "loop_mem.wav")
+            old = render.LOOP_BUFFER_MAX
+            render.LOOP_BUFFER_MAX = 0
+            try:
+                g = render.build_graph(p)
+                self.assertIn("concat", g.filter)
+                self.assertNotIn("aloop", g.filter)
+                b, _ = self.render(p, "loop_disk.wav")
+            finally:
+                render.LOOP_BUFFER_MAX = old
+            self.assertEqual(len(a), len(b))
+            self.assertLess(max(abs(x - y) for x, y in zip(a, b)), 1e-3, f"шов {seam}")
+            self.assertAlmostEqual(len(b) / r, 13.0, delta=0.02)
+
     def test_all_formats_encode(self):
         p = Project(tracks=[self.track(self.voice, ROLE_VOICE)], tail=0.5)
         for key, f in formats.available_formats().items():
