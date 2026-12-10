@@ -90,7 +90,8 @@
         </div>
         <h3>Начните с голоса диктора</h3>
         <p>Перетащите сюда запись голоса и фоновую музыку (MP3, WAV, M4A, FLAC, OGG…).<br>
-          Первый файл станет голосом, остальные — музыкой. Роль можно поменять.</p>
+          Первый файл станет голосом, остальные — музыкой (она повторяется до конца голоса).<br>
+          Файл, брошенный на существующую дорожку, встанет в неё следом за прошлыми.</p>
         <button class="accent-btn" id="btnAdd2">
           <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> Выбрать файлы</button>
       </div>
@@ -120,7 +121,7 @@
 
       <div class="grid2">
         <div class="field wide">
-          <div class="field-top"><label>Громкость</label><output id="inVolOut">0 дБ · 100%</output></div>
+          <div class="field-top"><label>Громкость дорожки</label><output id="inVolOut">0 дБ · 100%</output></div>
           <input type="range" class="range" id="inVol" min="-40" max="12" step="0.5" value="0">
         </div>
 
@@ -133,23 +134,9 @@
         </div>
         <div class="field">
           <label>Повтор по кругу</label>
-          <label class="switch big"><input type="checkbox" id="inLoop"><span></span><b>если короче микса</b></label>
-        </div>
-
-        <div class="field">
-          <label>Взять из файла: с … по</label>
           <div class="row">
-            <input class="time" id="inTrimStart" placeholder="0:00.00">
-            <span class="dash">—</span>
-            <input class="time" id="inTrimEnd" placeholder="до конца">
-          </div>
-        </div>
-        <div class="field">
-          <label>Обрезать по курсору</label>
-          <div class="row">
-            <button class="chip" id="btnCutBefore">✂ до курсора</button>
-            <button class="chip" id="btnCutAfter">✂ после курсора</button>
-            <button class="chip subtle" id="btnResetTrim" title="Вернуть весь файл">↺</button>
+            <label class="switch big"><input type="checkbox" id="inLoop"><span></span><b>до конца микса</b></label>
+            <span class="seam" id="inSeamBox">стык <input class="num xs" id="inSeam" type="number" min="0" max="10" step="0.5"> с</span>
           </div>
         </div>
 
@@ -164,6 +151,45 @@
         <div class="field wide">
           <label>Форма затухания</label>
           <div class="seg curves" id="inCurve"></div>
+        </div>
+      </div>
+
+      <div class="clips-head">
+        <h3>Фрагменты дорожки <span class="hint">звучат один за другим</span></h3>
+        <div class="row">
+          <span class="hint">переход</span>
+          <input class="num xs" id="inXfade" type="number" min="0" max="20" step="0.5" title="Плавный переход между фрагментами, с (0 — встык)">
+          <span class="hint">с</span>
+          <button class="accent-btn sm" id="btnAddClip" title="Добавить файл в конец этой дорожки">
+            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> Файл в дорожку</button>
+        </div>
+      </div>
+      <div class="clip-list" id="clipList"></div>
+
+      <div class="grid2 clip-detail" id="clipDetail">
+        <div class="field">
+          <label id="clipLabel">Взять из файла: с … по</label>
+          <div class="row">
+            <input class="time" id="inTrimStart" placeholder="0:00.00">
+            <span class="dash">—</span>
+            <input class="time" id="inTrimEnd" placeholder="до конца">
+          </div>
+        </div>
+        <div class="field">
+          <label>Обрезать по курсору</label>
+          <div class="row">
+            <button class="chip" id="btnCutBefore">✂ до курсора</button>
+            <button class="chip" id="btnCutAfter">✂ после курсора</button>
+            <button class="chip subtle" id="btnResetTrim" title="Вернуть весь файл">↺</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Пауза перед фрагментом, с</label>
+          <input class="num" id="inGap" type="number" min="0" max="600" step="0.5">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>Громкость фрагмента</label><output id="inGainOut">0 дБ</output></div>
+          <input type="range" class="range" id="inGain" min="-24" max="12" step="0.5" value="0">
         </div>
       </div>
       <div class="info" id="inInfo"></div>
@@ -231,11 +257,11 @@
   </section>
 </main>
 
-<div class="dropzone" id="dropzone"><div><div class="drop-ring"></div>Отпустите, чтобы добавить файлы</div></div>
+<div class="dropzone" id="dropzone"><div><div class="drop-ring"></div><span id="dropText">Отпустите, чтобы добавить файлы</span></div></div>
 <div class="toasts" id="toasts"></div>
+<input type="file" id="clipInput" multiple accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma,.aif,.aiff,.mka,.webm" hidden>
 <input type="file" id="fileInput" multiple accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma,.aif,.aiff,.mka,.webm" hidden>
 <input type="file" id="projInput" accept=".amix,application/json" hidden>
-<audio id="audio" preload="none"></audio>
 
 <div class="modal" id="exportModal" hidden>
   <div class="modal-card glass">

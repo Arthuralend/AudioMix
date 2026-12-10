@@ -53,34 +53,85 @@ def _channels(path: str) -> int:
         return 0
 
 
-def _track_chain(idx: int, t: Track, mix_end: float) -> Optional[str]:
+def _track_chains(ti: int, t: Track, mix_end: float,
+                  inputs: List[List[str]]) -> Optional[Tuple[List[str], str]]:
+    """Фильтры одной дорожки: фрагменты подряд -> повтор -> громкость, фейды, сдвиг."""
     length = t.play_length(mix_end)
     if length <= 0.0005:
         return None
-    seg = t.segment_length
-    parts = []
-    if _channels(t.path) == 1:
-        # моно -> одинаково в оба канала (без штатного ослабления на 3 дБ)
-        parts.append("pan=stereo|c0=c0|c1=c0")
-    parts += [
-        f"aformat=sample_fmts=fltp:sample_rates={INTERNAL_RATE}:channel_layouts=stereo",
-        f"atrim=start={_f(t.trim_start)}:end={_f(t.trim_start + seg)}",
-        "asetpts=PTS-STARTPTS",
-    ]
-    if t.loop and length > seg + 1e-3:
-        size = max(1, int(round(seg * INTERNAL_RATE)))
-        parts.append(f"aloop=loop=-1:size={size}")
-    parts += [f"atrim=end={_f(length)}", "asetpts=PTS-STARTPTS"]
+    lay = t.layout()
+    if not lay:
+        return None
+    need = lay if t.loop else [x for x in lay if x[1] < length - 1e-4] or lay[:1]
+    chains: List[str] = []
+    parts_out: List[Tuple[str, object, float]] = []
+    for j, (c, _start, seg, xf) in enumerate(need):
+        k = len(inputs)
+        inputs.append(["-i", c.path])
+        parts = []
+        if _channels(c.path) == 1:
+            # моно -> одинаково в оба канала (без штатного ослабления на 3 дБ)
+            parts.append("pan=stereo|c0=c0|c1=c0")
+        parts += [
+            f"aformat=sample_fmts=fltp:sample_rates={INTERNAL_RATE}:channel_layouts=stereo",
+            f"atrim=start={_f(c.trim_start)}:end={_f(c.trim_start + seg)}",
+            "asetpts=PTS-STARTPTS",
+        ]
+        if abs(c.gain_db) > 1e-6:
+            parts.append(f"volume={_f(c.gain_db)}dB")
+        lab = f"t{ti}c{j}"
+        chains.append(f"[{k}:a]" + ",".join(parts) + f"[{lab}]")
+        parts_out.append((lab, c, xf))
+
+    # фрагменты один за другим
+    cur = parts_out[0][0]
+    for j in range(1, len(parts_out)):
+        lab, c, xf = parts_out[j]
+        out = f"t{ti}s{j}"
+        if c.gap > 0:
+            chains.append(f"[{cur}]apad=pad_dur={_f(c.gap)}[{out}p]")
+            chains.append(f"[{out}p][{lab}]concat=n=2:v=0:a=1[{out}]")
+        elif xf > 0.005:
+            chains.append(f"[{cur}][{lab}]acrossfade=d={_f(xf)}:c1=qsin:c2=qsin[{out}]")
+        else:
+            chains.append(f"[{cur}][{lab}]concat=n=2:v=0:a=1[{out}]")
+        cur = out
+
+    # повтор всей цепочки до конца микса, с плавным стыком
+    seq = t.segment_length
+    if t.loop and length > seq + 1e-3:
+        x = t.loop_seam()
+        L = f"t{ti}l"
+        if x >= 0.02:
+            body = seq - x
+            chains += [
+                f"[{cur}]asplit=4[{L}a][{L}b][{L}c][{L}d]",
+                f"[{L}a]atrim=end={_f(x)}[{L}intro]",
+                f"[{L}b]atrim=start={_f(x)}:end={_f(seq - x)},asetpts=PTS-STARTPTS[{L}mid]",
+                f"[{L}c]atrim=start={_f(seq - x)},asetpts=PTS-STARTPTS[{L}tail]",
+                f"[{L}d]atrim=end={_f(x)}[{L}head]",
+                # конец цепочки плавно перетекает в её начало
+                f"[{L}tail][{L}head]acrossfade=d={_f(x - 0.005)}:c1=qsin:c2=qsin[{L}xf]",
+                f"[{L}mid][{L}xf]concat=n=2:v=0:a=1,"
+                f"aloop=loop=-1:size={int((body + 1) * INTERNAL_RATE)}[{L}body]",
+                f"[{L}intro][{L}body]concat=n=2:v=0:a=1[{L}]",
+            ]
+        else:
+            chains.append(f"[{cur}]aloop=loop=-1:size={int((seq + 1) * INTERNAL_RATE)}[{L}]")
+        cur = L
+
+    post = [f"atrim=end={_f(length)}", "asetpts=PTS-STARTPTS"]
     if abs(t.volume_db) > 1e-6:
-        parts.append(f"volume={_f(t.volume_db)}dB")
+        post.append(f"volume={_f(t.volume_db)}dB")
     fi, fo = t.effective_fades(mix_end)
     if fi > 0:
-        parts.append(f"afade=t=in:st=0:d={_f(fi)}:curve={t.fade_curve}")
+        post.append(f"afade=t=in:st=0:d={_f(fi)}:curve={t.fade_curve}")
     if fo > 0:
-        parts.append(f"afade=t=out:st={_f(length - fo)}:d={_f(fo)}:curve={t.fade_curve}")
+        post.append(f"afade=t=out:st={_f(length - fo)}:d={_f(fo)}:curve={t.fade_curve}")
     if t.offset > 0:
-        parts.append(f"adelay=delays={int(round(t.offset * 1000))}:all=1")
-    return f"[{idx}:a]" + ",".join(parts)
+        post.append(f"adelay=delays={int(round(t.offset * 1000))}:all=1")
+    chains.append(f"[{cur}]" + ",".join(post) + f"[t{ti}]")
+    return chains, f"t{ti}"
 
 
 def _mix(labels: List[str], out: str, length: float) -> str:
@@ -105,15 +156,14 @@ def build_graph(project: Project, *, start: float = 0.0, master: bool = True,
     chains: List[str] = []
     voices: List[str] = []
     musics: List[str] = []
-    for t in project.tracks:
+    for ti, t in enumerate(project.tracks):
         if t.muted or t.segment_length <= 0:
             continue
-        chain = _track_chain(len(inputs), t, length)
-        if chain is None:
+        res = _track_chains(ti, t, length, inputs)
+        if res is None:
             continue
-        label = f"t{len(inputs)}"
-        inputs.append(["-i", t.path])
-        chains.append(f"{chain}[{label}]")
+        tchains, label = res
+        chains += tchains
         (voices if t.role == ROLE_VOICE else musics).append(f"[{label}]")
     if not inputs:
         raise RenderError("Ни одна дорожка не попадает в микс (проверьте смещения и длину).")

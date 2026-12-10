@@ -76,9 +76,11 @@ class State:
     def project_from(self, data: dict) -> Project:
         p = Project.from_dict(data)
         for t in p.tracks:
-            if not self.check_media(t.path):
-                raise render.RenderError(f"Файл дорожки недоступен: {t.name}. "
-                                         f"Добавьте его заново.")
+            for c in t.clips:
+                if not self.check_media(c.path):
+                    raise render.RenderError(
+                        f"Файл «{c.name}» не найден в рабочей папке AudioMix. "
+                        f"Удалите его из дорожки и добавьте заново.")
         return p
 
 
@@ -133,7 +135,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/peaks":
                 return self._peaks()
             if path.startswith("/api/stream/"):
-                return self._stream(path.rsplit("/", 1)[1].split(".")[0])
+                name = path.rsplit("/", 1)[1]
+                return self._stream(name.split(".")[0], raw=name.endswith(".pcm"))
             if path.startswith("/api/job/"):
                 return self._job_status(path.rsplit("/", 1)[1])
             if path.startswith("/api/download/"):
@@ -275,7 +278,8 @@ class Handler(BaseHTTPRequestHandler):
             self.st.previews = {pid: (g, time.monotonic())}  # храним только последний
         self._json({"id": pid, "length": g.length})
 
-    def _stream(self, pid: str) -> None:
+    def _stream(self, pid: str, raw: bool = False) -> None:
+        """Звук превью: .pcm — сырые s16le 48 кГц стерео для Web Audio, иначе WAV."""
         with self.st.lock:
             item = self.st.previews.get(pid)
         if not item:
@@ -283,14 +287,15 @@ class Handler(BaseHTTPRequestHandler):
         g = item[0]
         self._kill_preview()
         cmd = render.command(g, ["-ac", "2", "-ar", str(render.INTERNAL_RATE),
-                                 "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"])
+                                 "-c:a", "pcm_s16le", "-f", "s16le" if raw else "wav",
+                                 "pipe:1"])
         cmd = cmd[:1] + ["-v", "error"] + cmd[1:]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 **ffmpeg_tools.popen_kwargs())
         with self.st.lock:
             self.st.preview_proc = proc
         self.send_response(200)
-        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Type", "application/octet-stream" if raw else "audio/wav")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -298,7 +303,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             assert proc.stdout is not None
             while True:
-                chunk = proc.stdout.read(32768)
+                chunk = proc.stdout.read(16384)
                 if not chunk:
                     break
                 self.wfile.write(chunk)

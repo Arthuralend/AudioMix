@@ -3,7 +3,7 @@
 Примеры:
   python -m audiomix mix --voice голос.wav --music фон.mp3 -o итог.mp3
   python -m audiomix mix --voice голос.wav --music фон.mp3 --music-volume -18 \\
-      --fade-in 2 --fade-out 4 --loop --duck --format aac --quality 0 -o итог.m4a
+      --fade-in 2 --fade-out 4 --duck --format aac --quality 0 -o итог.m4a
   python -m audiomix render проект.amix -o итог.opus
 """
 
@@ -58,7 +58,7 @@ def _export(project: Project, a: argparse.Namespace) -> int:
 
 def _track(path: str, role: str) -> Track:
     info = ffmpeg_tools.probe(path)
-    return Track(path=os.path.abspath(path), role=role, duration=info["duration"])
+    return Track.from_file(os.path.abspath(path), info["duration"], role=role)
 
 
 def cmd_mix(a: argparse.Namespace) -> int:
@@ -70,14 +70,24 @@ def cmd_mix(a: argparse.Namespace) -> int:
         t.volume_db = a.voice_volume
         t.offset = a.voice_offset
         p.tracks.append(t)
-    for m in a.music:
-        t = _track(m, ROLE_MUSIC)
+    if a.music:
+        # все файлы музыки — одна дорожка, звучат один за другим
+        t = Track(clips=[_track(m, ROLE_MUSIC).clips[0] for m in a.music], role=ROLE_MUSIC)
+        t.clips[0].trim_start = a.music_start
         t.volume_db = a.music_volume
         t.fade_in, t.fade_out = a.fade_in, a.fade_out
-        t.loop = a.loop
-        t.trim_start = a.music_start
+        t.loop = not a.no_loop
+        t.crossfade = a.crossfade
         t.fade_curve = a.curve
         p.tracks.append(t)
+    if len(a.voice) > 1:
+        # несколько файлов голоса — тоже одна дорожка, подряд с паузой
+        voice = p.tracks[0]
+        for vt in p.tracks[1:len(a.voice)]:
+            c = vt.clips[0]
+            c.gap = a.voice_gap
+            voice.clips.append(c)
+        del p.tracks[1:len(a.voice)]
     if a.length is not None:
         p.length_mode, p.manual_length = LENGTH_MANUAL, a.length
     elif a.voice:
@@ -105,8 +115,10 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd")
 
     m = sub.add_parser("mix", help="быстро свести голос и музыку")
-    m.add_argument("--voice", action="append", default=[], help="файл голоса (можно несколько)")
-    m.add_argument("--music", action="append", default=[], help="файл музыки (можно несколько)")
+    m.add_argument("--voice", action="append", default=[],
+                   help="файл голоса (можно несколько — прозвучат подряд)")
+    m.add_argument("--music", action="append", default=[],
+                   help="файл музыки (можно несколько — прозвучат подряд по кругу)")
     m.add_argument("--voice-volume", type=float, default=0.0, help="громкость голоса, дБ")
     m.add_argument("--music-volume", type=float, default=-14.0, help="громкость музыки, дБ")
     m.add_argument("--voice-offset", type=parse_time, default=0.0,
@@ -116,7 +128,12 @@ def main(argv=None) -> int:
     m.add_argument("--fade-in", type=float, default=1.5, help="нарастание музыки, с")
     m.add_argument("--fade-out", type=float, default=3.0, help="затухание музыки, с")
     m.add_argument("--curve", default="qsin", help="кривая: tri, qsin, hsin, log, exp")
-    m.add_argument("--loop", action="store_true", help="зациклить музыку, если она короче")
+    m.add_argument("--no-loop", action="store_true",
+                   help="не повторять музыку (по умолчанию она повторяется до конца голоса)")
+    m.add_argument("--crossfade", type=float, default=2.0,
+                   help="плавный переход между файлами музыки, с")
+    m.add_argument("--voice-gap", type=float, default=0.0,
+                   help="пауза между файлами голоса, с")
     m.add_argument("--tail", type=float, default=2.0, help="сколько секунд музыки после голоса")
     m.add_argument("--length", type=parse_time, help="задать длину итогового файла вручную")
     m.add_argument("--duck", action="store_true", help="автоприглушение музыки под голосом")

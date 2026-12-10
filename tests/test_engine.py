@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from audiomix import ffmpeg_tools, formats, render  # noqa: E402
 from audiomix.model import (LENGTH_LONGEST, LENGTH_MANUAL, ROLE_MUSIC, ROLE_VOICE,  # noqa: E402
-                            Project, Track, format_time, parse_time)
+                            Clip, Project, Track, format_time, parse_time)
 
 HAVE_FFMPEG = ffmpeg_tools.has_tool("ffmpeg") and ffmpeg_tools.has_tool("ffprobe")
 
@@ -67,10 +67,10 @@ class EngineTest(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def track(self, path, role, **kw):
-        t = Track(path=path, role=role, duration=ffmpeg_tools.probe(path)["duration"])
-        for k, v in kw.items():
-            setattr(t, k, v)
-        return t
+        return Track.from_file(path, ffmpeg_tools.probe(path)["duration"], role=role, **kw)
+
+    def clip(self, path, **kw):
+        return Clip(path=path, duration=ffmpeg_tools.probe(path)["duration"], **kw)
 
     def render(self, p, name="out.wav"):
         out = os.path.join(self.tmp, name)
@@ -137,6 +137,39 @@ class EngineTest(unittest.TestCase):
 
         self.assertLess(music_level(True), music_level(False) - 6)
 
+    def test_clips_in_sequence(self):
+        # голос: два файла подряд с паузой 1 с между ними
+        t = Track(clips=[self.clip(self.voice), self.clip(self.voice, gap=1.0)], role=ROLE_VOICE)
+        p = Project(tracks=[t], tail=0, limiter=False)
+        self.assertAlmostEqual(p.mix_length(), 9.0)
+        s, r = self.render(p)
+        self.assertAlmostEqual(len(s) / r, 9.0, delta=0.02)
+        self.assertLess(rms(s, r, 4.2, 4.8), 0.01)     # пауза
+        self.assertGreater(rms(s, r, 6.0, 7.0), 0.3)   # второй файл звучит
+
+    def test_clips_crossfade(self):
+        t = Track(clips=[self.clip(self.music), self.clip(self.music)], crossfade=1.0,
+                  role=ROLE_MUSIC)
+        self.assertAlmostEqual(t.segment_length, 5.0)
+        p = Project(tracks=[t], length_mode=LENGTH_LONGEST, limiter=False)
+        s, r = self.render(p)
+        self.assertAlmostEqual(len(s) / r, 5.0, delta=0.02)
+
+    def test_music_loops_until_voice_ends_without_gaps(self):
+        v = self.track(self.voice, ROLE_VOICE)
+        v2 = Track(clips=[self.clip(self.voice), self.clip(self.voice)], role=ROLE_VOICE)
+        m = self.track(self.music, ROLE_MUSIC, loop=True, loop_crossfade=0.5)
+        p = Project(tracks=[v2, m], tail=1.0, limiter=False)
+        self.assertAlmostEqual(p.mix_length(), 9.0)
+        # только музыка: голос выключен, длину микса задаём такой же
+        v2.muted = True
+        p.length_mode, p.manual_length = LENGTH_MANUAL, 9.0
+        s, r = self.render(p)
+        self.assertAlmostEqual(len(s) / r, 9.0, delta=0.02)
+        win = [rms(s, r, k / 20, (k + 1) / 20) for k in range(0, 180)]
+        self.assertGreater(min(win), 0.25, "провал громкости на стыке повторов")
+        del v
+
     def test_all_formats_encode(self):
         p = Project(tracks=[self.track(self.voice, ROLE_VOICE)], tail=0.5)
         for key, f in formats.available_formats().items():
@@ -178,10 +211,10 @@ class ModelTest(unittest.TestCase):
             parse_time("abc")
 
     def test_project_roundtrip(self):
-        p = Project(tracks=[Track(path="/x/голос.wav", role=ROLE_VOICE, duration=10,
-                                  trim_end=8.0)], ducking=True)
+        p = Project(tracks=[Track.from_file("/x/голос.wav", 10, role=ROLE_VOICE,
+                                            trim_end=8.0)], ducking=True)
         q = Project.from_dict(json.loads(json.dumps(p.to_dict())))
-        self.assertEqual(q.tracks[0].trim_end, 8.0)
+        self.assertEqual(q.tracks[0].clips[0].trim_end, 8.0)
         self.assertTrue(q.ducking)
         self.assertAlmostEqual(q.mix_length(), 10.0)
 
