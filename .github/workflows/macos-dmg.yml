@@ -1,0 +1,39 @@
+name: macOS DMG
+
+on:
+  push:
+    paths:
+      - "audiomix/**"
+      - "packaging/macos/**"
+      - ".github/workflows/macos-dmg.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14        # Apple Silicon (M1–M4)
+            arch: arm64
+          - runner: macos-15-intel  # Intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Сборка AudioMix.app и DMG
+        run: |
+          bash packaging/macos/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AudioMix-macOS-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 30

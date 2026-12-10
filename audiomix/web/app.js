@@ -806,11 +806,23 @@ $("btnNew").onclick = () => {
   commit(); resetHistory(); renderAll();
 };
 $("btnSave").onclick = saveProject;
-function saveProject() {
+const native = () => (window.pywebview && window.pywebview.api) || null;
+async function saveProject() {
+  const text = JSON.stringify({ version: 1, ...S.p }, null, 2);
+  if (native()) {
+    try {
+      const path = await native().save_project(S.projectName, text);
+      if (!path) return;
+      S.projectName = path.split(/[\\/]/).pop().replace(/\.amix$/i, "");
+      commit();
+      toast("Проект сохранён:\n" + path, "ok");
+    } catch (e) { toast("Не удалось сохранить проект: " + e.message, "err"); }
+    return;
+  }
   const name = prompt("Имя файла проекта:", S.projectName);
   if (!name) return;
   S.projectName = name.replace(/\.amix$/i, "");
-  const blob = new Blob([JSON.stringify({ version: 1, ...S.p }, null, 2)], { type: "application/json" });
+  const blob = new Blob([text], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob); a.download = S.projectName + ".amix"; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
@@ -968,8 +980,20 @@ async function pollJob() {
   $("exProgress").hidden = true; $("exDone").hidden = false;
   $("exDoneName").textContent = st.name;
   $("exDoneInfo").textContent = `${(st.size / 1048576).toFixed(2)} МБ · готово за ${st.seconds} с · ${st.path}`;
-  $("exDownload").href = `/api/download/${id}?t=${encodeURIComponent(TOKEN)}`;
-  $("exDownload").setAttribute("download", st.name);
+  const dl = $("exDownload");
+  if (native()) {
+    dl.removeAttribute("href"); dl.removeAttribute("download");
+    dl.textContent = "Сохранить как…";
+    dl.onclick = async (ev) => {
+      ev.preventDefault();
+      try { const pth = await native().save_copy(st.path); if (pth) toast("Сохранено:\n" + pth, "ok"); }
+      catch (e) { toast(e.message, "err"); }
+    };
+  } else {
+    dl.textContent = "Скачать"; dl.onclick = null;
+    dl.href = `/api/download/${id}?t=${encodeURIComponent(TOKEN)}`;
+    dl.setAttribute("download", st.name);
+  }
   $("exFolder").onclick = () => post("/api/open-folder", { path: st.path }).catch((e) => toast(e.message, "err"));
 }
 

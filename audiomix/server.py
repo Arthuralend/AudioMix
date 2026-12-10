@@ -399,6 +399,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": True})
 
 
+DEFAULT_PORT = 17321  # постоянный порт: браузер помнит проект между запусками
+
+
 def make_server(port: int = 0, token: Optional[str] = None):
     st = State(token or secrets.token_urlsafe(18))
     handler = type("BoundHandler", (Handler,), {"st": st})
@@ -407,13 +410,74 @@ def make_server(port: int = 0, token: Optional[str] = None):
     return srv, st
 
 
+def _make_server_prefer(port: int):
+    if port:
+        return make_server(port)
+    try:
+        return make_server(DEFAULT_PORT)
+    except OSError:  # порт занят (например, уже открыта другая копия)
+        return make_server(0)
+
+
+def _say(text: str) -> None:
+    try:
+        if sys.stdout is not None:
+            print(text, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+class NativeApi:
+    """Функции, доступные странице в отдельном окне (pywebview): родные диалоги сохранения."""
+
+    def __init__(self, st: State):
+        self._st = st
+        self._window = None
+
+    def _dialog(self, kind: str, filename: str = "", types=()):
+        import webview  # type: ignore
+        fd = getattr(webview, "FileDialog", None)
+        const = getattr(fd, kind.upper()) if fd else getattr(webview, kind.upper() + "_DIALOG")
+        kw = {"directory": os.path.expanduser("~")}
+        if filename:
+            kw["save_filename"] = filename
+        if types:
+            kw["file_types"] = tuple(types)
+        res = self._window.create_file_dialog(const, **kw)
+        if not res:
+            return None
+        return res if isinstance(res, str) else res[0]
+
+    def save_project(self, name, text):
+        path = self._dialog("save", _safe_name(str(name)) + ".amix")
+        if not path:
+            return None
+        if not path.lower().endswith(".amix"):
+            path += ".amix"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(str(text))
+        return path
+
+    def save_copy(self, src):
+        real = os.path.realpath(str(src))
+        if not real.startswith(os.path.realpath(self._st.exports) + os.sep) or not os.path.isfile(real):
+            raise ValueError("файл недоступен")
+        path = self._dialog("save", os.path.basename(real))
+        if not path:
+            return None
+        ext = os.path.splitext(real)[1]
+        if not path.lower().endswith(ext.lower()):
+            path += ext
+        shutil.copyfile(real, path)
+        return path
+
+
 def serve(port: int = 0, open_browser: bool = True, window: bool = True) -> int:
-    srv, st = make_server(port)
+    srv, st = _make_server_prefer(port)
     url = f"http://127.0.0.1:{srv.server_address[1]}/?t={st.token}"
-    print(f"AudioMix {__version__}")
-    print(f"Интерфейс: {url}")
-    print(f"Рабочая папка: {st.base}")
-    print("Закройте это окно (или нажмите Ctrl+C), чтобы выйти.")
+    _say(f"AudioMix {__version__}")
+    _say(f"Интерфейс: {url}")
+    _say(f"Рабочая папка: {st.base}")
     if window:
         try:
             import webview  # type: ignore  # pywebview — необязательно, отдельное окно
@@ -421,10 +485,17 @@ def serve(port: int = 0, open_browser: bool = True, window: bool = True) -> int:
             webview = None
         if webview is not None:
             threading.Thread(target=srv.serve_forever, daemon=True).start()
-            webview.create_window("AudioMix", url, width=1360, height=860, min_size=(1000, 680))
-            webview.start()
+            api = NativeApi(st)
+            api._window = webview.create_window(
+                "AudioMix", url, width=1380, height=880, min_size=(1000, 680), js_api=api,
+                background_color="#F2F5FC")
+            try:
+                webview.start(private_mode=False)  # сохранять состояние между запусками
+            except TypeError:  # старый pywebview
+                webview.start()
             srv.shutdown()
             return 0
+    _say("Закройте это окно (или нажмите Ctrl+C), чтобы выйти.")
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
