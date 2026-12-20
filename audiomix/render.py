@@ -321,12 +321,81 @@ def _run_ffmpeg(cmd: List[str], total: float, progress: Optional[ProgressCb], st
     if cancel is not None and cancel.is_set():
         raise Cancelled("Отменено")
     if proc.returncode != 0:
-        lines = err.strip().splitlines()
-        # сообщения фильтров/кодеков (в квадратных скобках) — самое полезное для диагностики
-        notes = [ln for ln in lines if ln.lstrip().startswith("[") and "@" in ln]
-        tail = "\n".join((notes[-14:] or lines[-12:]))
-        raise FFmpegFailed(f"Ошибка ffmpeg (код {proc.returncode}):\n{tail}", err)
+        raise _failed(proc.returncode, err)
     return err
+
+
+def _failed(rc: int, err: str) -> FFmpegFailed:
+    lines = err.strip().splitlines()
+    # сообщения фильтров/кодеков (в квадратных скобках) — самое полезное для диагностики
+    notes = [ln for ln in lines if ln.lstrip().startswith("[") and "@" in ln]
+    tail = "\n".join((notes[-14:] or lines[-12:]))
+    return FFmpegFailed(f"Ошибка ffmpeg (код {rc}):\n{tail}", err)
+
+
+def _run_pipeline(mix_cmd: List[str], enc_cmd: List[str], total: float,
+                  progress: Optional[ProgressCb], stage: str,
+                  cancel: Optional[threading.Event], base: float = 0.0, span: float = 1.0
+                  ) -> Tuple[int, str]:
+    """Два ffmpeg одновременно: сведение -> (канал) -> кодирование. Каждый на своём ядре,
+    без промежуточного файла. Возвращает (код выхода сведения, его сообщения);
+    ошибка кодирования поднимается как FFmpegFailed."""
+    kw = ffmpeg_tools.popen_kwargs()
+    mix = subprocess.Popen(mix_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=subprocess.DEVNULL, **kw)
+    enc_cmd = enc_cmd[:1] + ["-progress", "pipe:1", "-nostats"] + enc_cmd[1:]
+    try:
+        enc = subprocess.Popen(enc_cmd, stdin=mix.stdout, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, **kw)
+    except Exception:
+        mix.kill()
+        mix.wait()
+        raise
+    assert mix.stdout is not None and enc.stdout is not None
+    mix.stdout.close()   # теперь канал принадлежит кодировщику
+    errs = {"mix": [], "enc": []}
+    threads = [threading.Thread(target=lambda p=p, k=k: errs[k].append(p.stderr.read()), daemon=True)
+               for p, k in ((mix, "mix"), (enc, "enc"))]
+    for t in threads:
+        t.start()
+
+    def finish():
+        for t in threads:
+            t.join()
+        for p in (mix, enc):
+            for f in (p.stdout, p.stderr):
+                if f is not None and not f.closed:
+                    f.close()
+
+    for raw in enc.stdout:
+        if cancel is not None and cancel.is_set():
+            for p in (mix, enc):
+                p.kill()
+            mix.wait()
+            enc.wait()
+            finish()
+            raise Cancelled("Отменено")
+        line = raw.decode("utf-8", "replace").strip()
+        if line.startswith("out_time_us=") and progress and total > 0:
+            try:
+                cur = int(line.split("=", 1)[1]) / 1e6
+            except ValueError:
+                continue
+            progress(base + span * max(0.0, min(1.0, cur / total)), stage)
+    enc.wait()
+    if enc.returncode != 0 and mix.poll() is None:
+        mix.kill()
+    mix.wait()
+    finish()
+    mix_err = b"".join(errs["mix"]).decode("utf-8", "replace")
+    enc_err = b"".join(errs["enc"]).decode("utf-8", "replace")
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("Отменено")
+    if enc.returncode != 0:
+        if mix.returncode not in (0, None) and mix.returncode != -9:
+            raise _failed(mix.returncode, mix_err)   # кодировщик упал из-за сведения
+        raise _failed(enc.returncode, enc_err)
+    return mix.returncode, mix_err
 
 
 def measure_loudness(project: Project, progress: Optional[ProgressCb] = None,
@@ -354,10 +423,11 @@ def export(project: Project, out_path: str, fmt: Format, quality: int, *,
            metadata: Optional[dict] = None,
            progress: Optional[ProgressCb] = None,
            cancel: Optional[threading.Event] = None) -> None:
-    """Экспорт в два шага: микс -> временный WAV (32 бит float), затем WAV -> нужный формат.
+    """Экспорт: сведение и кодирование идут одновременно двумя процессами ffmpeg
+    (на разных ядрах), звук передаётся между ними без потерь (32 бит float).
 
-    Так кодирование не зависит от сложного графа фильтров, а если ffmpeg сообщил об
-    ошибке уже после того, как весь микс записан, результат всё равно сохраняется.
+    Кодирование не зависит от сложного графа фильтров, а если ffmpeg сообщил об
+    ошибке уже после того, как весь микс передан, результат всё равно сохраняется.
     """
     loud = None
     if project.normalize:
@@ -366,33 +436,32 @@ def export(project: Project, out_path: str, fmt: Format, quality: int, *,
                 f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
                 f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
                 f":offset={m['target_offset']}:linear=true")
-        base, span = 0.4, 0.45
+        base = 0.4
     else:
-        base, span = 0.0, 0.8
+        base = 0.0
     g = build_graph(project, loudnorm=loud)
     if sample_rate not in fmt.sample_rates:
         sample_rate = fmt.sample_rates[-1] if sample_rate > fmt.sample_rates[-1] else fmt.sample_rates[0]
-    tmp_wav = out_path + ".mix.part.wav"
     tmp = out_path + ".part." + fmt.ext
+    mix_cmd = command(g, ["-c:a", "pcm_f32le", "-f", "nut", "pipe:1"])
+    mix_cmd.insert(1, "-nostats")
+    out_args = ["-ar", str(sample_rate), "-ac", str(channels)] + fmt.args(quality)
+    for k, v in (metadata or {}).items():
+        if v:
+            out_args += ["-metadata", f"{k}={v}"]
+    enc_cmd = [ffmpeg_tools.tool("ffmpeg"), "-hide_banner", "-nostdin", "-y",
+               "-f", "nut", "-i", "pipe:0", "-map", "0:a", "-vn"] + out_args + [tmp]
     try:
-        try:
-            _run_ffmpeg(command(g, ["-c:a", "pcm_f32le", "-rf64", "auto", "-f", "wav", tmp_wav]),
-                        g.length, progress, "Сведение…", cancel, base, span)
-        except FFmpegFailed:
+        rc, mix_err = _run_pipeline(mix_cmd, enc_cmd, g.length, progress, "Сведение и кодирование…",
+                                    cancel, base, 1.0 - base)
+        if rc != 0:
             got = 0.0
             try:
-                got = ffmpeg_tools.probe(tmp_wav)["duration"]
+                got = ffmpeg_tools.probe(tmp)["duration"]
             except Exception:  # noqa: BLE001
                 pass
             if got < g.length - 0.05:
-                raise
-        out_args = ["-ar", str(sample_rate), "-ac", str(channels)] + fmt.args(quality)
-        for k, v in (metadata or {}).items():
-            if v:
-                out_args += ["-metadata", f"{k}={v}"]
-        enc = [ffmpeg_tools.tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", tmp_wav,
-               "-map", "0:a", "-vn"] + out_args + [tmp]
-        _run_ffmpeg(enc, g.length, progress, "Кодирование…", cancel, base + span, 1.0 - base - span)
+                raise _failed(rc, mix_err)
         os.replace(tmp, out_path)
     except FFmpegFailed as e:
         log = os.path.join(os.path.dirname(out_path) or ".", "AudioMix — журнал ошибки.txt")
@@ -405,12 +474,11 @@ def export(project: Project, out_path: str, fmt: Format, quality: int, *,
             pass
         raise
     finally:
-        for f in (tmp, tmp_wav):
-            if os.path.exists(f):
-                try:
-                    os.remove(f)
-                except OSError:
-                    pass
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     if progress:
         progress(1.0, "Готово")
 

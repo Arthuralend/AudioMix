@@ -10,6 +10,7 @@ import copy
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
@@ -77,20 +78,29 @@ class Item:
     progress: float = 0.0
 
 
+def default_workers(n_items: int) -> int:
+    """Сколько записей сводить одновременно: каждая занимает ~2 ядра (сведение + кодирование)."""
+    cores = os.cpu_count() or 2
+    return max(1, min(n_items, cores // 2 or 1, 8))
+
+
 @dataclass
 class Batch:
     items: List[Item] = field(default_factory=list)
     folder: str = ""
     cancel: threading.Event = field(default_factory=threading.Event)
-    current: int = -1
+    workers: int = 1
+
+    @property
+    def running(self) -> List[int]:
+        return [i for i, it in enumerate(self.items) if it.state == "run"]
 
     @property
     def progress(self) -> float:
         if not self.items:
             return 1.0
         done = sum(1 for i in self.items if i.state in ("ok", "error", "skip"))
-        cur = self.items[self.current].progress if 0 <= self.current < len(self.items) \
-            and self.items[self.current].state == "run" else 0.0
+        cur = sum(i.progress for i in self.items if i.state == "run")
         return (done + cur) / len(self.items)
 
 
@@ -98,28 +108,37 @@ def run(batch: Batch, template: Project, voices: List[Clip], music: Optional[Lis
         fmt: Format, quality: int, *, sample_rate: int = 48000, channels: int = 2,
         metadata: Optional[dict] = None,
         on_change: Optional[Callable[[], None]] = None) -> None:
-    """Сводит и сохраняет все записи по очереди. Ошибка в одной записи не останавливает остальные."""
+    """Сводит и сохраняет все записи (по batch.workers одновременно).
+    Ошибка в одной записи не останавливает остальные."""
     os.makedirs(batch.folder, exist_ok=True)
-    for i, v in enumerate(voices):
+    names_lock = threading.Lock()
+
+    def one(i: int, v: Clip) -> None:
         item = batch.items[i]
         if batch.cancel.is_set():
             item.state = "skip"
-            continue
-        batch.current = i
+            return
         item.state = "run"
         try:
             p = make_project(template, v, music)
-            out = output_name(v.name, fmt.ext, batch.folder)
+            with names_lock:   # имя занимаем сразу, чтобы параллельные записи не совпали
+                out = output_name(v.name, fmt.ext, batch.folder)
+                open(out, "wb").close()
             meta = dict(metadata or {})
             meta.setdefault("title", os.path.splitext(v.name)[0])
 
-            def progress(frac, _stage, item=item):
+            def progress(frac, _stage):
                 item.progress = frac
                 if on_change:
                     on_change()
 
-            render.export(p, out, fmt, quality, sample_rate=sample_rate, channels=channels,
-                          metadata=meta, progress=progress, cancel=batch.cancel)
+            try:
+                render.export(p, out, fmt, quality, sample_rate=sample_rate, channels=channels,
+                              metadata=meta, progress=progress, cancel=batch.cancel)
+            except BaseException:
+                if os.path.exists(out) and os.path.getsize(out) == 0:
+                    os.remove(out)
+                raise
             item.path = out
             item.state = "ok"
         except render.Cancelled:
@@ -130,4 +149,7 @@ def run(batch: Batch, template: Project, voices: List[Clip], music: Optional[Lis
         item.progress = 1.0
         if on_change:
             on_change()
-    batch.current = -1
+
+    with ThreadPoolExecutor(max_workers=max(1, batch.workers)) as pool:
+        for f in [pool.submit(one, i, v) for i, v in enumerate(voices)]:
+            f.result()

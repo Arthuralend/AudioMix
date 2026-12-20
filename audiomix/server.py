@@ -390,7 +390,8 @@ class Handler(BaseHTTPRequestHandler):
         channels = 1 if int(body.get("channels", 2)) == 1 else 2
         meta = {k: str(v) for k, v in (body.get("metadata") or {}).items() if v}
         folder = os.path.join(self.st.exports, "Пакет " + time.strftime("%Y-%m-%d %H-%M-%S"))
-        b = batch.Batch(items=[batch.Item(name=v.name) for v in voices], folder=folder)
+        b = batch.Batch(items=[batch.Item(name=v.name) for v in voices], folder=folder,
+                        workers=batch.default_workers(len(voices)))
         bid = uuid.uuid4().hex[:12]
         self.st.batches[bid] = b
         threading.Thread(target=batch.run, daemon=True,
@@ -403,7 +404,8 @@ class Handler(BaseHTTPRequestHandler):
         if not b:
             return self._error("нет задачи", 404)
         self._json({
-            "progress": b.progress, "folder": b.folder, "current": b.current,
+            "progress": b.progress, "folder": b.folder, "running": b.running,
+            "workers": b.workers,
             "done": all(i.state in ("ok", "error", "skip") for i in b.items),
             "items": [{"name": i.name, "state": i.state, "error": i.error, "path": i.path,
                        "progress": i.progress} for i in b.items],

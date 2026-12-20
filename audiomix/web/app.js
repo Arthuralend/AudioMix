@@ -1430,7 +1430,7 @@ async function bxPoll() {
   const errs = st.items.filter((i) => i.state === "error").length;
   $("bxBar").style.width = (st.progress * 100).toFixed(1) + "%";
   $("bxStage").textContent = st.done ? `Готово: ${ok} из ${n}` + (errs ? `, с ошибкой: ${errs}` : "")
-    : `${st.current + 1} из ${n}: ${st.items[st.current] ? st.items[st.current].name : ""} · всего ${Math.round(st.progress * 100)}%`;
+    : `Готово ${ok} из ${n} · параллельно сводится: ${st.running.length} · всего ${Math.round(st.progress * 100)}%`;
   if (!st.done) { bxRender(st); setTimeout(bxPoll, 400); return; }
   BX.id = null; bxRender(st);
   $("bxFolder").hidden = ok === 0;

@@ -223,37 +223,43 @@ class EngineTest(unittest.TestCase):
 
     # некоторые сборки ffmpeg сообщают об ошибке в самом конце, когда микс уже записан
     def test_error_after_complete_mix_is_tolerated(self):
-        real = render._run_ffmpeg
-        calls = []
+        real = render._run_pipeline
 
-        def flaky(cmd, *a, **kw):
-            err = real(cmd, *a, **kw)
-            calls.append(cmd)
-            if len(calls) == 1:
-                raise render.FFmpegFailed("Error while filtering: Invalid argument", err)
-            return err
+        def flaky(*a, **kw):   # сведение «упало» в самом конце, но всё уже передано
+            real(*a, **kw)
+            return 234, "Error while filtering: Invalid argument"
 
         p = Project(tracks=[self.track(self.voice, ROLE_VOICE)], tail=1)
-        render._run_ffmpeg = flaky
+        render._run_pipeline = flaky
         try:
             s, r = self.render(p)
         finally:
-            render._run_ffmpeg = real
+            render._run_pipeline = real
         self.assertAlmostEqual(len(s) / r, 5.0, delta=0.02)
 
     def test_real_error_is_reported(self):
-        real = render._run_ffmpeg
+        real = render._run_pipeline
 
-        def broken(cmd, *a, **kw):
-            raise render.FFmpegFailed("сломано", "")
+        def broken(mix_cmd, *a, **kw):   # сведение оборвалось на 1-й секунде
+            real(mix_cmd[:-1] + ["-t", "1", mix_cmd[-1]], *a, **kw)
+            return 234, "Error while filtering: Invalid argument"
 
         p = Project(tracks=[self.track(self.voice, ROLE_VOICE)], tail=1)
-        render._run_ffmpeg = broken
+        out = os.path.join(self.tmp, "broken.wav")
+        render._run_pipeline = broken
         try:
             with self.assertRaises(render.FFmpegFailed):
-                self.render(p)
+                render.export(p, out, self.wav, 0)
         finally:
-            render._run_ffmpeg = real
+            render._run_pipeline = real
+        self.assertFalse(os.path.exists(out))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "AudioMix — журнал ошибки.txt")))
+
+    def test_encoder_error_is_reported(self):
+        p = Project(tracks=[self.track(self.voice, ROLE_VOICE)], tail=1)
+        bad = formats.Format("bad", "bad", "wav", "no_such_encoder", [formats.Quality("x", [])])
+        with self.assertRaises(render.FFmpegFailed):
+            render.export(p, os.path.join(self.tmp, "bad.wav"), bad, 0)
 
 
 class ModelTest(unittest.TestCase):

@@ -63,11 +63,23 @@ def _he_aac() -> Format:
                   default_quality=2, extra=["-profile:a", "aac_he", "-movflags", "+faststart"])
 
 
+OPUS_RATES = (
+    (256, ""), (192, ""), (160, ""), (128, ""), (112, ""), (96, ""), (80, ""), (64, ""),
+    (56, ""), (48, ""), (40, "речь и музыка"), (32, "речь и музыка"),
+    (24, "речь, аудиокниги"), (20, "речь"), (16, "речь, лучше моно"), (14, "речь, моно"),
+    (12, "речь, моно"), (10, "речь, моно, заметно хуже"), (8, "речь, моно, минимум"),
+    (6, "самый маленький размер, только речь, моно"),
+)
+
+
 def _opus() -> Format:
-    q = [Quality(f"{b} кбит/с VBR", ["-b:a", f"{b}k"]) for b in (256, 192, 160, 128, 96, 64, 48)]
+    # до 24 кбит/с включительно — режим voip: кодек настраивается на разборчивость речи
+    q = [Quality(f"{b} кбит/с VBR" + (f" — {hint}" if hint else ""),
+                 ["-b:a", f"{b}k", "-application", "voip" if b <= 24 else "audio"])
+         for b, hint in OPUS_RATES]
     return Format("opus", "Opus (.opus, лучший сжатый кодек)", "opus", "libopus", q,
                   default_quality=2, sample_rates=(48000,),
-                  extra=["-vbr", "on", "-compression_level", "10", "-application", "audio"])
+                  extra=["-vbr", "on", "-compression_level", "10"])
 
 
 def _vorbis() -> Format:
